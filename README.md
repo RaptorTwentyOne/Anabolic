@@ -37,7 +37,7 @@ TCPView, Process Monitor, WizTree, CrystalDiskMark, PingPlotter and
 BlueScreenView do, and its pages say which one they follow. **Ctrl+K**
 finds any of it by typing, a tool's name included:
 
-![Ctrl+K: typing "latency" opens the Stutters page with frame times and driver latency, "bsod" the Crashes page, and "crystal" a disk's speed test and health](docs/screenshots/palette.gif)
+![Ctrl+K: typing "latency" opens the Stutters page with frame times and driver latency, "pingplotter" the pings to the router, the internet and a server, and "crystal" a disk's speed test and health](docs/screenshots/palette.gif)
 
 You open a task manager when something is wrong: a game stutters, the fans
 spin up, a disk sits at 100 % and nothing says why. That is exactly when most
