@@ -34,7 +34,7 @@ mod quality;
 mod usage;
 mod wifi;
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NetTab {
     #[default]
     Programs,

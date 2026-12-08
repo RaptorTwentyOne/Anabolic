@@ -16,6 +16,7 @@ impl App {
             || self.service_dialog.is_some()
             || self.confirm.is_some()
             || self.run_dialog.is_some()
+            || self.palette.is_some()
         {
             return;
         }
@@ -31,6 +32,7 @@ impl App {
         let mut jump: Option<isize> = None;
         let mut cycle_view = false;
         let mut step: Option<bool> = None;
+        let mut open_palette = false;
         ctx.input_mut(|i| {
             // Back and forward, as in a browser; not under an open menu or
             // list, which would stay open over another page. In a text
@@ -59,6 +61,9 @@ impl App {
             }
             if i.consume_key(Modifiers::COMMAND, Key::N) {
                 out.push(UiCmd::RunTask);
+            }
+            if i.consume_key(Modifiers::COMMAND, Key::K) {
+                open_palette = true;
             }
             // The home page, as in a browser.
             if !typing && i.consume_key(Modifiers::ALT, Key::Home) {
@@ -173,6 +178,9 @@ impl App {
                 out.push(UiCmd::Select(None));
             }
         });
+        if open_palette {
+            self.open_palette("");
+        }
         if cycle_view {
             self.set_view(self.settings.view.next());
         }

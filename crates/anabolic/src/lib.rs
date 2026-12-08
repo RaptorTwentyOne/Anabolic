@@ -45,6 +45,7 @@ mod netnames;
 mod network_page;
 mod origin;
 mod overview_page;
+mod palette;
 mod panes;
 mod perf;
 mod platform;

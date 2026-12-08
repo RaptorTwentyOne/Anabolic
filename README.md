@@ -262,6 +262,7 @@ one in KDE's shortcut settings.
 | Keys | |
 |---|---|
 | Alt+Home | Overview |
+| Ctrl+K | Find a page, a program or a service by typing; a tool's name works too (Autoruns, LatencyMon, PingPlotter) |
 | Ctrl+1 … Ctrl+9, Ctrl+0 | The pages below it, in the order of the rail; Ctrl+0 is MCP |
 | Ctrl+D | Disk space |
 | Ctrl+E | Crashes |

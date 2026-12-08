@@ -300,6 +300,11 @@ pub struct App {
     pending_stack: bool,
     /// The shortcuts and colours page (F1).
     help_open: bool,
+    /// Ctrl+K: find a page, a program or a service by typing.
+    palette: Option<crate::palette::Palette>,
+    /// `--palette TEXT`: open it with TEXT typed, once there is a snapshot
+    /// (tests).
+    pending_palette: Option<String>,
     /// What changed since the version that ran last: shown until closed.
     whats_new: Vec<crate::whats_new::Release>,
     /// The notification area icon, while closing hides the window.
@@ -837,6 +842,13 @@ impl App {
             }),
             pending_stack: args.iter().any(|a| a == "--stack"),
             help_open: args.iter().any(|a| a == "--help-page"),
+            palette: None,
+            pending_palette: args.iter().any(|a| a == "--palette").then(|| {
+                value("--palette")
+                    .filter(|v| !v.starts_with("--"))
+                    .unwrap_or_default()
+                    .to_string()
+            }),
             whats_new,
             tray: None,
             tray_failed: false,
@@ -1861,6 +1873,7 @@ impl eframe::App for App {
         }
 
         self.find_window(&ctx, &mut cmds);
+        self.palette_window(&ctx, &mut cmds);
         self.handle(cmds);
         // The service list: every refresh while its page is open; otherwise
         // now and then, for the services a process' details name.

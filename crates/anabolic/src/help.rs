@@ -23,6 +23,11 @@ const SHORTCUTS: [(&str, &[(&str, &str)]); 4] = [
             ),
             ("Alt+Home", "Overview"),
             (
+                "Ctrl+K",
+                "Find a page, a program or a service by typing; a tool's name works too \
+                 (Autoruns, LatencyMon, PingPlotter)",
+            ),
+            (
                 "Alt+← →",
                 "Back and forward through the pages and processes visited; the mouse's back and \
                  forward buttons too",

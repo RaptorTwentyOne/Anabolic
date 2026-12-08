@@ -181,6 +181,79 @@ impl App {
         self.find.focus = true;
     }
 
+    /// Ctrl+K, with `query` already typed.
+    pub(super) fn open_palette(&mut self, query: &str) {
+        self.palette = Some(crate::palette::Palette::new(
+            query,
+            &self.snapshot,
+            self.services.list.as_deref(),
+        ));
+    }
+
+    pub(super) fn palette_window(&mut self, ctx: &egui::Context, out: &mut Vec<UiCmd>) {
+        if !self.snapshot.processes.is_empty()
+            && let Some(query) = self.pending_palette.take()
+        {
+            self.open_palette(&query);
+        }
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        use crate::palette::{DevicesShow, Go, Outcome, StartupShow};
+        let go = match palette.show(ctx) {
+            Outcome::Open => return,
+            Outcome::Closed => {
+                self.palette = None;
+                return;
+            }
+            Outcome::Go(go) => go,
+        };
+        self.palette = None;
+        match go {
+            Go::Page(tab) => self.settings.tab = tab,
+            Go::Perf(view) => {
+                self.settings.tab = Tab::Performance;
+                self.perf_view = view;
+            }
+            Go::Network(tab) => {
+                self.settings.tab = Tab::Network;
+                self.network.tab = tab;
+            }
+            Go::Startup(show) => {
+                self.settings.tab = Tab::Startup;
+                self.startup.show_everything = show == StartupShow::Everything;
+                self.startup.show_boots = show == StartupShow::Boots;
+            }
+            Go::Crashes { changes } => {
+                self.settings.tab = Tab::Crashes;
+                self.crashes.changes = changes;
+            }
+            Go::Devices(show) => {
+                use crate::devices_view::Which;
+                self.settings.tab = Tab::Performance;
+                self.perf_view = PerfView::Devices;
+                self.devices.interrupts = show == DevicesShow::Interrupts;
+                self.devices.packages = show == DevicesShow::Packages;
+                match show {
+                    DevicesShow::Usb => self.devices.which = Which::Usb,
+                    DevicesShow::Every if self.devices.which == Which::Usb => {
+                        self.devices.which = Which::Connected;
+                    }
+                    _ => {}
+                }
+            }
+            Go::Process(key) => {
+                self.go_to(key);
+                self.settings.show_details = true;
+            }
+            Go::Service(name) => out.push(UiCmd::SelectService(name)),
+            Go::RunTask => out.push(UiCmd::RunTask),
+            Go::FindHandle => out.push(UiCmd::OpenFind),
+            Go::CopyReport => out.push(UiCmd::CopyReport),
+            Go::Shortcuts => self.help_open = true,
+        }
+    }
+
     pub(super) fn find_window(&mut self, ctx: &egui::Context, out: &mut Vec<UiCmd>) {
         if !self.find.open {
             return;

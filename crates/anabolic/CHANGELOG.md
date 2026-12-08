@@ -6,6 +6,10 @@ new since the one before.
 
 ## Unreleased
 
+- **Ctrl+K** goes anywhere by typing: a page or one of its tabs, a disk
+  or a GPU, a running program, a service, or an action such as Run new
+  task. A tool's name works too: "autoruns" goes to Startup > Everything,
+  "latencymon" to Stutters, "pingplotter" to Network > Quality.
 - **Not on crates.io.** Anabolic is released here only, with its
   installer and zips; the notes of 0.8.0 said otherwise.
 
