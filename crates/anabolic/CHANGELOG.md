@@ -4,7 +4,10 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
-## Unreleased
+## 0.8.1 (2026-12-08)
+
+Ctrl+K goes anywhere by typing, a blue screen's dump names the driver
+to blame, and the DNS cache works again on Windows 11 26H2.
 
 - **Blue screens, explained** (Crashes page), in the manner of
   BlueScreenView and WhoCrashed: the dump Windows keeps of a stop error
