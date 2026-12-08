@@ -27,6 +27,9 @@ new since the one before.
   each time Windows tried to send the report, every few hours, at that
   time; it is listed once, at the time it happened. A stop error's or a
   driver reset's cause is named in words instead of as an exception.
+- **Fixed:** Network > Quality said "none are lost" over a server that
+  does not answer pings, its row at 100 % lost. It now says that row is
+  left out and why.
 - **Not on crates.io.** Anabolic is released here only, with its
   installer and zips; the notes of 0.8.0 said otherwise.
 

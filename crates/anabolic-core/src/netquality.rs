@@ -372,7 +372,17 @@ traced route shows from which hop on.",
         );
     }
     if router.or(internet).is_some_and(|s| s.sent >= 5) {
-        "No trouble: replies come quickly and none are lost.".into()
+        // A row that never answers shows 100 % lost; say why it is left out.
+        let silent = |s: Option<Stats>| s.is_some_and(|s| s.silent());
+        let left_out = match (silent(internet), silent(server)) {
+            (true, true) => {
+                " The internet address and the server do not answer pings, so they are left out."
+            }
+            (true, false) => " The internet address does not answer pings, so it is left out.",
+            (false, true) => " The server does not answer pings, so it is left out.",
+            (false, false) => "",
+        };
+        format!("No trouble: replies come quickly and none are lost.{left_out}")
     } else {
         "Measuring…".into()
     }
@@ -421,6 +431,13 @@ mod tests {
         assert!(verdict(Some(lossy), Some(good), None).contains("between this PC and the router"));
         assert!(verdict(Some(good), Some(lossy), None).contains("past it"));
         assert!(verdict(Some(good), Some(good), None).starts_with("No trouble"));
+        let silent = Stats {
+            sent: 60,
+            lost: 60,
+            ..Stats::default()
+        };
+        let v = verdict(Some(good), Some(good), Some(silent));
+        assert!(v.starts_with("No trouble") && v.contains("server does not answer pings"));
     }
 
     #[test]
