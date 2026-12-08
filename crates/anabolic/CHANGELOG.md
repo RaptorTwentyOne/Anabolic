@@ -19,6 +19,10 @@ new since the one before.
   or a GPU, a running program, a service, or an action such as Run new
   task. A tool's name works too: "autoruns" goes to Startup > Everything,
   "latencymon" to Stutters, "pingplotter" to Network > Quality.
+- **Fixed:** on Windows 11 26H2 the DNS cache (Network > Hosts and DNS)
+  was empty and connections had no names from it: Windows now gives the
+  cache's table only to ipconfig and its own WMI provider. Anabolic reads
+  it through that provider, as Get-DnsClientCache does.
 - **Fixed:** a driver reset Windows had queued to report was listed again
   each time Windows tried to send the report, every few hours, at that
   time; it is listed once, at the time it happened. A stop error's or a
