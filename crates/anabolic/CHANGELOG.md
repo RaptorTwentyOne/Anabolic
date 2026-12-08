@@ -6,10 +6,23 @@ new since the one before.
 
 ## Unreleased
 
+- **Blue screens, explained** (Crashes page), in the manner of
+  BlueScreenView and WhoCrashed: the dump Windows keeps of a stop error
+  (Minidump, MEMORY.DMP) or of a problem it recovered from
+  (LiveKernelReports) is read for the stop's parameters and the driver to
+  blame, the one a parameter points into or the first on the stack that
+  is not part of Windows: what it is, when it was built, whether the same
+  file is still installed, and the drivers on the stack. A dump no log
+  names is listed too. In `anabolic-cli crashes`, and `get_crashes` for
+  MCP clients.
 - **Ctrl+K** goes anywhere by typing: a page or one of its tabs, a disk
   or a GPU, a running program, a service, or an action such as Run new
   task. A tool's name works too: "autoruns" goes to Startup > Everything,
   "latencymon" to Stutters, "pingplotter" to Network > Quality.
+- **Fixed:** a driver reset Windows had queued to report was listed again
+  each time Windows tried to send the report, every few hours, at that
+  time; it is listed once, at the time it happened. A stop error's or a
+  driver reset's cause is named in words instead of as an exception.
 - **Not on crates.io.** Anabolic is released here only, with its
   installer and zips; the notes of 0.8.0 said otherwise.
 

@@ -45,6 +45,81 @@ pub struct Crash {
     pub dump: Option<String>,
     /// The folder of the system's report about it.
     pub report: Option<String>,
+    /// What the kernel dump of a stop error, or of a problem Windows
+    /// recovered from, says; the driver it blames is in `module`.
+    pub kernel: Option<Box<KernelFacts>>,
+}
+
+/// What a kernel dump says, besides the code and the driver to blame.
+#[derive(Clone, Debug, Default)]
+pub struct KernelFacts {
+    pub params: [u64; 4],
+    /// The dump's kind, and the build of Windows then.
+    pub dump_kind: &'static str,
+    pub build: u32,
+    /// How the driver in `module` was found to blame.
+    pub how: Option<crate::kdump::How>,
+    /// The driver's maker and what it is, from its file.
+    pub company: Option<String>,
+    pub description: Option<String>,
+    /// When the driver was built, as Unix seconds; not known for Windows'
+    /// own files, which carry a hash where the time would be.
+    pub built: Option<u32>,
+    /// The file of the driver installed now: whether it is the one that was
+    /// running (false: it has been updated since), and its version.
+    pub same_file: Option<bool>,
+    pub installed_version: Option<String>,
+    /// The drivers on the stack of the thread that stopped, the most recent
+    /// first.
+    pub stack: Vec<String>,
+    /// A stop the hardware reported (WHEA): no driver is to blame.
+    pub hardware: bool,
+}
+
+impl KernelFacts {
+    /// The stop's parameters, as a debugger shows them.
+    pub fn params_words(&self) -> String {
+        let [a, b, c, d] = self.params;
+        format!("0x{a:X}, 0x{b:X}, 0x{c:X}, 0x{d:X}")
+    }
+
+    /// What the driver is and who made it.
+    pub fn maker(&self) -> Option<String> {
+        let parts: Vec<&str> = [self.description.as_deref(), self.company.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// The day the driver was built, local.
+    pub fn built_day(&self) -> Option<String> {
+        let filetime = (i64::from(self.built?) + 11_644_473_600) * 10_000_000;
+        crate::sysinfo::local_time(filetime).map(|t| t.chars().take(10).collect())
+    }
+
+    /// The driver installed now, against the one that ran.
+    pub fn installed_words(&self) -> Option<String> {
+        Some(if self.same_file? {
+            "the same file".into()
+        } else {
+            match &self.installed_version {
+                Some(v) => format!("another file, version {v}: updated or replaced since"),
+                None => "another file: updated or replaced since".into(),
+            }
+        })
+    }
+
+    /// Why no driver is named, when none is.
+    pub fn no_driver(&self) -> Option<&'static str> {
+        if self.hardware {
+            Some("none: the hardware reported an error (the processor, the memory or a device)")
+        } else if self.how.is_none() && !self.dump_kind.is_empty() {
+            Some("none found: only Windows' own drivers were on the stack")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -138,6 +213,7 @@ pub fn exception_words(code: u32) -> Option<&'static str> {
 pub fn stop_words(code: u32) -> Option<&'static str> {
     Some(match code {
         0x0A => "IRQL_NOT_LESS_OR_EQUAL",
+        0x24 => "NTFS_FILE_SYSTEM",
         0x19 => "BAD_POOL_HEADER",
         0x1A => "MEMORY_MANAGEMENT",
         0x1E => "KMODE_EXCEPTION_NOT_HANDLED",
@@ -147,20 +223,35 @@ pub fn stop_words(code: u32) -> Option<&'static str> {
         0x7A => "KERNEL_DATA_INPAGE_ERROR",
         0x7E => "SYSTEM_THREAD_EXCEPTION_NOT_HANDLED",
         0x7F => "UNEXPECTED_KERNEL_MODE_TRAP",
+        0x7B => "INACCESSIBLE_BOOT_DEVICE",
+        0x8E => "KERNEL_MODE_EXCEPTION_NOT_HANDLED",
+        0x9C => "MACHINE_CHECK_EXCEPTION (a hardware error)",
         0x9F => "DRIVER_POWER_STATE_FAILURE",
         0xA0 => "INTERNAL_POWER_ERROR",
         0xC2 => "BAD_POOL_CALLER",
+        0xC4 => "DRIVER_VERIFIER_DETECTED_VIOLATION",
+        0xC5 => "DRIVER_CORRUPTED_EXPOOL",
         0xD1 => "DRIVER_IRQL_NOT_LESS_OR_EQUAL",
+        0xD5 => "DRIVER_PAGE_FAULT_IN_FREED_SPECIAL_POOL",
+        0xE2 => "MANUALLY_INITIATED_CRASH",
+        0xED => "UNMOUNTABLE_BOOT_VOLUME",
         0xEF => "CRITICAL_PROCESS_DIED",
+        0xF4 => "CRITICAL_OBJECT_TERMINATION",
         0xFC => "ATTEMPTED_EXECUTE_OF_NOEXECUTE_MEMORY",
         0x101 => "CLOCK_WATCHDOG_TIMEOUT",
         0x109 => "CRITICAL_STRUCTURE_CORRUPTION",
+        0x10E => "VIDEO_MEMORY_MANAGEMENT_INTERNAL",
+        0x113 => "VIDEO_DXGKRNL_FATAL_ERROR",
         0x116 => "VIDEO_TDR_FAILURE",
         0x119 => "VIDEO_SCHEDULER_INTERNAL_ERROR",
         0x124 => "WHEA_UNCORRECTABLE_ERROR (a hardware error)",
+        0x12B => "FAULTY_HARDWARE_CORRUPTED_PAGE (a hardware error)",
         0x133 => "DPC_WATCHDOG_VIOLATION",
         0x139 => "KERNEL_SECURITY_CHECK_FAILURE",
+        0x13A => "KERNEL_MODE_HEAP_CORRUPTION",
         0x154 => "UNEXPECTED_STORE_EXCEPTION",
+        0x1C7 => "STORE_DATA_STRUCTURE_CORRUPTION",
+        0x1C8 => "MANUALLY_INITIATED_POWER_BUTTON_HOLD (the power button was held)",
         _ => return None,
     })
 }
@@ -201,6 +292,19 @@ pub fn signal_name(signal: u32) -> Option<&'static str> {
 /// A crash's cause in words: the exception or signal, or its code.
 pub fn cause(c: &Crash) -> Option<String> {
     let code = c.code?;
+    if c.kind == CrashKind::StopError {
+        let code = crate::kdump::plain_code(code);
+        return Some(match stop_words(code) {
+            Some(name) => format!("{name} (0x{code:X})"),
+            None => format!("stop code 0x{code:X}"),
+        });
+    }
+    if c.kind == CrashKind::DriverReset {
+        return Some(match live_event_words(code) {
+            Some(words) => format!("{words} (0x{code:X})"),
+            None => format!("live kernel event 0x{code:X}"),
+        });
+    }
     if cfg!(windows) {
         Some(match exception_words(code) {
             Some(words) => format!("{words} (0x{code:08X})"),

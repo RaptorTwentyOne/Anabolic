@@ -14,20 +14,25 @@
 //! The System log has display driver resets (Display 4101) and stop errors
 //! (WER-SystemErrorReporting 1001). Error Reporting's report folders reach
 //! further back than the logs and keep its dumps; local crash dumps go to
-//! a folder of their own.
+//! a folder of their own. The kernel dumps of stop errors (Minidump,
+//! MEMORY.DMP) and of the problems Windows recovered from
+//! (LiveKernelReports) are read for the stop's parameters and the driver
+//! to blame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RegGetValueW};
 use windows::core::w;
 
-use crate::crashes::{Crash, CrashKind, Crashes, live_event_words, stop_words};
+use crate::crashes::{Crash, CrashKind, Crashes, KernelFacts, live_event_words, stop_words};
 use crate::evtlog::{Event, oldest, query};
+use crate::kdump::{self, KernelDump};
 use crate::util::from_wide;
 
 const SECOND: i64 = 10_000_000;
+const HOUR: i64 = 3600 * SECOND;
 
 pub fn read() -> Result<Crashes, String> {
     let started = Instant::now();
@@ -47,6 +52,7 @@ pub fn read() -> Result<Crashes, String> {
     let dumps = local_dumps();
     let since = oldest("Application");
     let mut crashes = assemble(&events, &reports, &dumps, since);
+    kernel_dumps(&mut crashes, &mut notes);
     crashes.sort_by_key(|c| std::cmp::Reverse(c.at));
     // Error Reporting keeps reports from before the log's start: the
     // records reach back to the older of the two.
@@ -292,6 +298,9 @@ fn assemble(
     let mut used: Vec<&Path> = Vec::new();
     let mut out: Vec<Crash> = Vec::new();
     let mut dotnet: Vec<&Event> = Vec::new();
+    // Error Reporting logs a report it has queued again each time it tries
+    // to send it, every few hours: one crash for each report.
+    let mut logged: HashSet<String> = HashSet::new();
     for e in events {
         let mut c = Crash {
             at: e.at,
@@ -372,6 +381,12 @@ fn assemble(
                         c.version = p(2);
                     }
                     "LiveKernelEvent" => {
+                        let id = e.get("ReportId").map(|v| v.trim().to_ascii_lowercase());
+                        if let Some(id) = id.filter(|v| !v.is_empty())
+                            && !logged.insert(id)
+                        {
+                            continue;
+                        }
                         c.kind = CrashKind::DriverReset;
                         c.program = "Windows".into();
                         c.code = p(1).as_deref().and_then(hex).map(|v| v as u32);
@@ -388,6 +403,10 @@ fn assemble(
                     if let Some(r) = reports.iter().find(|r| r.folder == Path::new(folder)) {
                         used.push(&r.folder);
                         c.report = Some(folder.to_string());
+                        // When it happened, not when the report was sent.
+                        if c.kind == CrashKind::DriverReset && r.at > 0 {
+                            c.at = r.at;
+                        }
                         if c.dump.is_none() {
                             c.dump = r.dump.as_ref().map(|d| d.display().to_string());
                         }
@@ -419,6 +438,12 @@ fn assemble(
                 c.detail = Some(match c.code.and_then(stop_words) {
                     Some(name) => format!("{name}: {p1}"),
                     None => p1.to_string(),
+                });
+                c.kernel = stop_params(p1).map(|params| {
+                    Box::new(KernelFacts {
+                        params,
+                        ..KernelFacts::default()
+                    })
                 });
                 c.dump = known(e.get("param2"));
             }
@@ -487,6 +512,40 @@ fn assemble(
 
 /// A crash from a report alone.
 fn from_report(r: &Report) -> Option<Crash> {
+    let system = match r.kind.as_str() {
+        "LiveKernelEvent" => Some(CrashKind::DriverReset),
+        "BlueScreen" => Some(CrashKind::StopError),
+        _ => None,
+    };
+    if let Some(kind) = system {
+        let code = r
+            .sig("Code")
+            .or_else(|| r.sig("BCCode"))
+            .and_then(hex)
+            .map(|v| v as u32);
+        let mut c = Crash {
+            at: r.at,
+            kind,
+            program: "Windows".into(),
+            code,
+            ..Crash::default()
+        };
+        if kind == CrashKind::DriverReset {
+            c.detail = code.map(|code| match live_event_words(code) {
+                Some(words) => words.to_string(),
+                None => format!("live kernel event 0x{code:X}"),
+            });
+        } else {
+            let p = |n: u32| r.sig(&format!("BCP{n}")).and_then(hex);
+            if let (Some(a), Some(b), Some(c3), Some(d)) = (p(1), p(2), p(3), p(4)) {
+                c.kernel = Some(Box::new(KernelFacts {
+                    params: [a, b, c3, d],
+                    ..KernelFacts::default()
+                }));
+            }
+        }
+        return Some(c);
+    }
     let kind = match r.kind.as_str() {
         "APPCRASH" | "BEX" | "BEX64" | "MoAppCrash" | "CLR20r3" => CrashKind::Crash,
         "AppHangB1" | "AppHangXProcB1" | "MoAppHang" | "MoAppHangXProc" => CrashKind::Hang,
@@ -544,6 +603,283 @@ fn dotnet_detail(text: &str) -> String {
         .take(12)
         .collect();
     lines.join("\n")
+}
+
+/// A stop's parameters as the System log has them:
+/// `0x000000d1 (0x0000000000000010, 0x0000000000000002, 0x…, 0x…)`.
+fn stop_params(text: &str) -> Option<[u64; 4]> {
+    let inner = text.split_once('(')?.1.split_once(')')?.0;
+    let values: Vec<u64> = inner.split(',').filter_map(hex).collect();
+    values.try_into().ok()
+}
+
+const DUMPS_NEED_ADMIN: &str = "The dumps of stop errors and of the problems Windows recovered \
+                                from need administrator rights: run Anabolic as administrator to \
+                                see the driver to blame.";
+
+/// Reads the kernel dumps of stop errors and of the problems Windows
+/// recovered from. The crash a dump belongs to gets the stop's parameters,
+/// the moment and the driver to blame; a dump no event or report names is
+/// a crash of its own.
+fn kernel_dumps(crashes: &mut Vec<Crash>, notes: &mut Vec<String>) {
+    let mut drivers = Drivers::new();
+    let note = |notes: &mut Vec<String>| {
+        if !notes.iter().any(|n| n == DUMPS_NEED_ADMIN) {
+            notes.push(DUMPS_NEED_ADMIN.to_string());
+        }
+    };
+    let mut read: HashSet<String> = HashSet::new();
+    for c in crashes.iter_mut() {
+        if !matches!(c.kind, CrashKind::StopError | CrashKind::DriverReset) {
+            continue;
+        }
+        let Some(path) = c.dump.clone() else {
+            continue;
+        };
+        match kdump::read(Path::new(&path)) {
+            Ok(d) if same_stop(c, &d) => {
+                read.insert(path.to_ascii_lowercase());
+                apply(c, &d, &mut drivers);
+            }
+            // MEMORY.DMP is written over by the next stop.
+            Ok(_) => c.dump = None,
+            Err(_) if denied(Path::new(&path)) => note(notes),
+            Err(_) => {}
+        }
+    }
+
+    let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) else {
+        return;
+    };
+    let mut found: Vec<(PathBuf, CrashKind)> = Vec::new();
+    let mut list =
+        |dir: &Path, kind: CrashKind, notes: &mut Vec<String>| match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for e in entries.flatten() {
+                    let path = e.path();
+                    if e.file_type().is_ok_and(|t| t.is_dir()) {
+                        if kind == CrashKind::DriverReset
+                            && let Ok(inner) = std::fs::read_dir(&path)
+                        {
+                            found.extend(inner.flatten().map(|e| (e.path(), kind)));
+                        }
+                    } else {
+                        found.push((path, kind));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => note(notes),
+            Err(_) => {}
+        };
+    list(&root.join("Minidump"), CrashKind::StopError, notes);
+    list(
+        &root.join("LiveKernelReports"),
+        CrashKind::DriverReset,
+        notes,
+    );
+    found.push((root.join("MEMORY.DMP"), CrashKind::StopError));
+    found.retain(|(p, _)| {
+        p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dmp"))
+            && !read.contains(&p.display().to_string().to_ascii_lowercase())
+    });
+    // The small dumps first: a big one of the same stop then adds nothing.
+    found.sort_by_key(|(p, _)| std::fs::metadata(p).map_or(u64::MAX, |m| m.len()));
+
+    for (path, kind) in found {
+        let d = match kdump::read(&path) {
+            Ok(d) => d,
+            Err(_) if denied(&path) => {
+                note(notes);
+                continue;
+            }
+            Err(_) => continue,
+        };
+        // The same stop in another dump: a small one beside MEMORY.DMP, or a
+        // live report's whole kernel beside its small dump.
+        if let Some(c) = crashes
+            .iter_mut()
+            .find(|c| c.kind == kind && same_stop(c, &d) && (c.at - d.at).abs() <= 6 * HOUR)
+        {
+            let told = c
+                .kernel
+                .as_ref()
+                .is_some_and(|k| k.how.is_some() || !k.stack.is_empty());
+            if !told && !d.drivers.is_empty() {
+                c.dump = Some(path.display().to_string());
+                apply(c, &d, &mut drivers);
+            }
+            continue;
+        }
+        let mut c = Crash {
+            at: d.at,
+            kind,
+            program: "Windows".into(),
+            dump: Some(path.display().to_string()),
+            ..Crash::default()
+        };
+        if kind == CrashKind::DriverReset {
+            c.detail = live_event_words(d.code).map(str::to_string);
+        }
+        apply(&mut c, &d, &mut drivers);
+        crashes.push(c);
+    }
+}
+
+/// The part of Windows that kept a live dump: its folder in
+/// LiveKernelReports.
+fn live_component(dump: &str) -> Option<String> {
+    let folder = Path::new(dump).parent()?;
+    let root = folder.parent()?.file_name()?.to_str()?;
+    root.eq_ignore_ascii_case("LiveKernelReports")
+        .then(|| folder.file_name()?.to_str().map(str::to_string))
+        .flatten()
+}
+
+fn denied(path: &Path) -> bool {
+    std::fs::File::open(path).is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// Whether a dump is of this crash: the same code, and the same parameters
+/// when the crash has them.
+fn same_stop(c: &Crash, d: &KernelDump) -> bool {
+    c.code.map(kdump::plain_code) == Some(kdump::plain_code(d.code))
+        && c.kernel
+            .as_ref()
+            .is_none_or(|k| k.params == [0; 4] || k.params == d.params)
+}
+
+/// What a kernel dump says, onto its crash.
+fn apply(c: &mut Crash, d: &KernelDump, drivers: &mut Drivers) {
+    if d.at > 0 {
+        c.at = d.at;
+    }
+    let code = kdump::plain_code(d.code);
+    c.code = Some(code);
+    // A code without words: the part of Windows that kept the dump says
+    // what it was about (LiveKernelReports\NetAdapterCx\…).
+    if c.kind == CrashKind::DriverReset
+        && live_event_words(code).is_none()
+        && let Some(part) = c.dump.as_deref().and_then(live_component)
+    {
+        c.detail = Some(format!("live kernel event 0x{code:X}, kept by {part}"));
+    }
+    let mut facts = KernelFacts {
+        params: d.params,
+        dump_kind: d.kind.label(),
+        build: d.build,
+        stack: d.stack.clone(),
+        hardware: kdump::hardware(d.code),
+        ..KernelFacts::default()
+    };
+    if let Some(b) = d.blame(&mut |name| drivers.windows_own(name)) {
+        facts.how = Some(b.how);
+        let windows = drivers.windows_own(&b.driver.name);
+        // Windows' own files carry a hash where the time would be.
+        let now = crate::recorder::unix_now();
+        facts.built = (!windows
+            && (946_684_800..=now + 86_400).contains(&u64::from(b.driver.stamp)))
+        .then_some(b.driver.stamp);
+        if let Some(file) = drivers.file(&b.driver.name) {
+            c.module_path = Some(file.path.clone());
+            facts.company.clone_from(&file.company);
+            facts.description.clone_from(&file.description);
+            facts.installed_version.clone_from(&file.version);
+            facts.same_file = file.stamp.map(|s| s == b.driver.stamp);
+            if facts.same_file == Some(true) {
+                c.module_version.clone_from(&file.version);
+            }
+        }
+        c.module = Some(b.driver.name);
+    }
+    c.kernel = Some(Box::new(facts));
+}
+
+/// A driver's file, as installed now.
+struct DriverFile {
+    path: String,
+    company: Option<String>,
+    description: Option<String>,
+    version: Option<String>,
+    /// The time stamped in it when it was built.
+    stamp: Option<u32>,
+}
+
+/// The files of drivers by name: those loaded now, then Windows' folders.
+struct Drivers {
+    loaded: HashMap<String, String>,
+    files: HashMap<String, Option<DriverFile>>,
+}
+
+impl Drivers {
+    fn new() -> Self {
+        let devices = crate::winfile::DeviceMap::build();
+        let loaded = crate::modules::loaded_drivers(&devices)
+            .into_iter()
+            .map(|m| (m.name.to_ascii_lowercase(), m.path.to_string()))
+            .collect();
+        Self {
+            loaded,
+            files: HashMap::new(),
+        }
+    }
+
+    fn file(&mut self, name: &str) -> Option<&DriverFile> {
+        let key = name.to_ascii_lowercase();
+        if !self.files.contains_key(&key) {
+            let file = self.find(&key);
+            self.files.insert(key.clone(), file);
+        }
+        self.files.get(&key)?.as_ref()
+    }
+
+    fn find(&self, key: &str) -> Option<DriverFile> {
+        // The copies of the storage drivers that write a dump.
+        let bare = key.strip_prefix("dump_").unwrap_or(key);
+        let path = self
+            .loaded
+            .get(key)
+            .or_else(|| self.loaded.get(bare))
+            .cloned()
+            .or_else(|| {
+                let root = std::env::var("SystemRoot").ok()?;
+                [
+                    format!(r"{root}\System32\drivers\{bare}"),
+                    format!(r"{root}\System32\{bare}"),
+                ]
+                .into_iter()
+                .find(|p| Path::new(p).is_file())
+            })?;
+        let info = crate::winfile::file_info(&path);
+        Some(DriverFile {
+            stamp: pe_stamp(Path::new(&path)),
+            path,
+            company: info.company,
+            description: info.description,
+            version: info.version,
+        })
+    }
+
+    /// Whether a driver is part of Windows, by its file's maker.
+    fn windows_own(&mut self, name: &str) -> bool {
+        self.file(name)
+            .and_then(|f| f.company.as_deref())
+            .is_some_and(|c| c.contains("Microsoft"))
+    }
+}
+
+/// The time stamped in a PE file's header when it was built.
+fn pe_stamp(path: &Path) -> Option<u32> {
+    use std::io::Read;
+    let mut head = Vec::with_capacity(4096);
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut head)
+        .ok()?;
+    let at = |i: usize| Some(u32::from_le_bytes(head.get(i..i + 4)?.try_into().ok()?));
+    let nt = at(0x3C)? as usize;
+    (head.get(nt..nt + 4)? == b"PE\0\0").then_some(())?;
+    at(nt + 8)
 }
 
 /// The dump among an event's attached files.
@@ -711,6 +1047,50 @@ mod tests {
         assert_eq!(list[0].code, Some(0xC000_0409));
         assert_eq!(list[0].module.as_deref(), Some("libcef.dll"));
         assert_eq!(list[0].report.as_deref(), Some(r"C:\WER\x"));
+    }
+
+    #[test]
+    fn counts_a_queued_kernel_report_once_at_the_time_it_happened() {
+        // Error Reporting logs a queued report again each time it tries to
+        // send it.
+        let event = |at: &str| {
+            xml(
+                "Windows Error Reporting",
+                1001,
+                at,
+                &[
+                    ("EventName", "LiveKernelEvent"),
+                    ("P1", "141"),
+                    ("StorePath", r"C:\WER\ReportQueue\Kernel_141_x"),
+                    ("ReportId", "438b7323-10a2-4135"),
+                ],
+            )
+        };
+        let events: Vec<Event> = [event("2026-12-08T07:30:06Z"), event("2026-12-08T10:21:49Z")]
+            .iter()
+            .map(|x| parse(x).unwrap())
+            .collect();
+        let report = Report {
+            folder: PathBuf::from(r"C:\WER\ReportQueue\Kernel_141_x"),
+            kind: "LiveKernelEvent".into(),
+            at: 134_401_458_663_656_122,
+            id: "438b7323-10a2-4135".into(),
+            ..Report::default()
+        };
+        let list = assemble(&events, &[report], &HashMap::new(), Some(0));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].kind, CrashKind::DriverReset);
+        assert_eq!(list[0].at, 134_401_458_663_656_122);
+        assert_eq!(list[0].code, Some(0x141));
+
+        // A stop error's parameters, as the System log has them.
+        assert_eq!(
+            stop_params(
+                "0x000000d1 (0x0000000000000010, 0x0000000000000002, 0x0000000000000000, 0xfffff80123456789)"
+            ),
+            Some([0x10, 2, 0, 0xFFFF_F801_2345_6789])
+        );
+        assert_eq!(stop_params("0x000000d1"), None);
     }
 
     #[test]

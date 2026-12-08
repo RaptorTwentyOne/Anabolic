@@ -52,6 +52,7 @@ pub mod hotkey;
 pub mod hwinfo;
 pub mod instance;
 pub mod interrupts;
+pub mod kdump;
 pub mod latency;
 pub mod limits;
 pub mod lineage;

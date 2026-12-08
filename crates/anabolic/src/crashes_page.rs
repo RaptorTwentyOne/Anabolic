@@ -13,7 +13,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anabolic_core::crashes::{Crash, CrashKind, Crashes, Group, cause, groups};
+use anabolic_core::crashes::{Crash, CrashKind, Crashes, Group, cause, groups, stop_words};
 use anabolic_core::sysinfo::{local_time, now_filetime};
 use crossbeam_channel::{Receiver, bounded};
 use eframe::egui::{self, Align, Label, Layout, RichText, Sense, Ui};
@@ -41,6 +41,8 @@ pub struct CrashesView {
     pub program: Option<String>,
     /// The crash in the pane: when it was and its program.
     selected: Option<(i64, String)>,
+    /// `--crash PROGRAM`: open that program's latest crash once read.
+    pub open_latest: bool,
     groups: Option<(Arc<Crashes>, Vec<Group>)>,
     /// What changed on the PC, day by day, instead of the crashes.
     pub changes: bool,
@@ -200,6 +202,19 @@ pub fn show(ui: &mut Ui, view: &mut CrashesView, out: &mut Vec<UiCmd>) {
         .is_some_and(|(of, _)| Arc::ptr_eq(of, &crashes));
     if fresh {
         view.groups = Some((crashes.clone(), groups(&crashes.crashes)));
+    }
+    if view.open_latest {
+        view.open_latest = false;
+        view.selected = crashes
+            .crashes
+            .iter()
+            .filter(|c| {
+                view.program
+                    .as_deref()
+                    .is_some_and(|p| c.program.eq_ignore_ascii_case(p))
+            })
+            .max_by_key(|c| c.at)
+            .map(|c| (c.at, c.program.clone()));
     }
 
     header(ui, view, &crashes);
@@ -608,8 +623,23 @@ fn menu(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) {
     }
 }
 
-/// What to search the web for: the program, the module and the code.
+/// What to search the web for: the program, the module and the code; for
+/// a stop, its name and the driver.
 fn search(c: &Crash) -> Option<String> {
+    if matches!(c.kind, CrashKind::StopError | CrashKind::DriverReset) {
+        let mut words = Vec::new();
+        if let Some(code) = c.code {
+            words.push(match (c.kind, stop_words(code)) {
+                (CrashKind::StopError, Some(name)) => {
+                    name.split(" (").next().unwrap_or(name).to_string()
+                }
+                (CrashKind::StopError, None) => format!("bug check 0x{code:X}"),
+                _ => format!("LiveKernelEvent {code:X}"),
+            });
+        }
+        words.extend(c.module.clone());
+        return (!words.is_empty()).then(|| words.join(" "));
+    }
     let mut words = vec![c.program.clone()];
     if let Some(m) = &c.module {
         words.push(m.clone());
@@ -643,9 +673,28 @@ fn details(c: &Crash) -> String {
     add("Process ID", c.pid.map(|p| p.to_string()));
     add("Ran for", c.ran_ms.map(ran));
     add("Cause", cause(c));
-    add("Module", c.module.clone());
-    add("Module path", c.module_path.clone());
-    add("Module version", c.module_version.clone());
+    let kernel = c.kernel.as_deref();
+    let module = if kernel.is_some() { "Driver" } else { "Module" };
+    add(module, c.module.clone());
+    add(&format!("{module} path"), c.module_path.clone());
+    add(&format!("{module} version"), c.module_version.clone());
+    if let Some(k) = kernel {
+        add("Why that driver", k.how.map(|h| h.words()));
+        add("Driver to blame", k.no_driver().map(str::to_string));
+        add("What it is", k.maker());
+        add("Built", k.built_day());
+        add("Installed now", k.installed_words());
+        add(
+            "On the stack",
+            (!k.stack.is_empty()).then(|| k.stack.join(", ")),
+        );
+        add("Parameters", Some(k.params_words()));
+        add(
+            "Dump kind",
+            (!k.dump_kind.is_empty())
+                .then(|| format!("{}, Windows build {}", k.dump_kind, k.build)),
+        );
+    }
     add("Offset", c.offset.map(|o| format!("0x{o:X}")));
     add("Dump", c.dump.clone());
     add("Report", c.report.clone());
@@ -678,15 +727,56 @@ fn pane(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) -> bool {
         if let Some(why) = cause(c) {
             panes::fact(ui, "Cause", why);
         }
+        let kernel = c.kernel.as_deref();
         if let Some(m) = &c.module {
             let v = c
                 .module_version
                 .as_deref()
                 .map_or(m.clone(), |v| format!("{m}, version {v}"));
-            panes::fact(ui, "In module", v);
+            let label = if kernel.is_some() {
+                "Driver to blame"
+            } else {
+                "In module"
+            };
+            panes::fact(ui, label, v);
+        }
+        if let Some(k) = kernel {
+            if let Some(how) = k.how {
+                panes::fact(ui, "Why that one", how.words());
+            }
+            if let Some(none) = k.no_driver() {
+                panes::fact(ui, "Driver to blame", none.to_string());
+            }
+            if let Some(maker) = k.maker() {
+                panes::fact(ui, "What it is", maker);
+            }
+            if let Some(day) = k.built_day() {
+                panes::fact(ui, "Built", day);
+            }
+            if let Some(words) = k.installed_words() {
+                panes::fact(ui, "Installed now", words);
+            }
         }
         if let Some(p) = &c.module_path {
-            panes::fact(ui, "Module's file", p.clone());
+            let label = if kernel.is_some() {
+                "Driver's file"
+            } else {
+                "Module's file"
+            };
+            panes::fact(ui, label, p.clone());
+        }
+        if let Some(k) = kernel {
+            if !k.stack.is_empty() {
+                panes::fact(ui, "On the stack", k.stack.join(", "));
+            }
+            panes::fact(ui, "Parameters", k.params_words());
+            if !k.dump_kind.is_empty() {
+                panes::fact(
+                    ui,
+                    "Dump kind",
+                    format!("{}, Windows build {}", k.dump_kind, k.build),
+                );
+            }
         }
         if let Some(o) = c.offset {
             panes::fact(ui, "At", format!("0x{o:X} into it"));

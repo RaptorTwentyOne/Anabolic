@@ -425,6 +425,7 @@ impl App {
                     | "--service-delete"
                     | "--startup"
                     | "--boots"
+                    | "--crash"
                     | "--stutters"
                     | "--network"
                     | "--activity"
@@ -484,6 +485,11 @@ impl App {
         if args.iter().any(|a| a == "--changes") {
             settings.tab = Tab::Crashes;
             crashes.changes = true;
+        }
+        if let Some(program) = value("--crash") {
+            settings.tab = Tab::Crashes;
+            crashes.show_program(program);
+            crashes.open_latest = true;
         }
         if args.iter().any(|a| a == "--activity") {
             settings.tab = Tab::Activity;

@@ -90,8 +90,11 @@ and System logs, its report folders): programs that crashed (the module the faul
 exception in words, how long the process had run, its .NET exception and stack, the dump Windows \
 kept), programs that hung and were closed or stopped responding a while, programs Windows' \
 resource exhaustion detector thought were leaking memory, display drivers it reset, and stop \
-errors (blue screens). Newest first, with a summary by program: how many times, the latest and \
-the module most of its crashes were in. Filter by program. Use it when a program keeps closing, \
+errors (blue screens). For a stop error or a driver Windows reset, the kernel dump it kept is \
+read: the stop's parameters, the driver to blame (module) and why, what it is and when it was \
+built, whether the same file is still installed, and the drivers on the stack. Newest first, \
+with a summary by program: how many times, the latest and the module most of its crashes were \
+in. Filter by program. Use it when a program keeps closing, \
 a game crashes to the desktop, the screen goes black for a moment or the PC restarted with a \
 blue screen; get_boot_history says how each session ended. It only reads."
 } else {
@@ -153,6 +156,32 @@ fn crash_row(c: &anabolic_core::crashes::Crash) -> Value {
     }
     if let Some(ms) = c.ran_ms {
         row["ran_seconds"] = json!(seconds(ms));
+    }
+    if let Some(k) = &c.kernel {
+        let mut kernel = json!({ "parameters": k.params.map(|p| format!("0x{p:X}")) });
+        let texts = [
+            ("why_this_driver", k.how.map(|h| h.words())),
+            ("no_driver", k.no_driver().map(str::to_string)),
+            ("what_the_driver_is", k.maker()),
+            ("driver_built", k.built_day()),
+            ("driver_installed_now", k.installed_words()),
+            (
+                "dump_kind",
+                (!k.dump_kind.is_empty()).then(|| k.dump_kind.to_string()),
+            ),
+        ];
+        for (key, value) in texts {
+            if let Some(v) = value {
+                kernel[key] = json!(v);
+            }
+        }
+        if !k.stack.is_empty() {
+            kernel["drivers_on_the_stack"] = json!(k.stack);
+        }
+        if k.build != 0 {
+            kernel["windows_build"] = json!(k.build);
+        }
+        row["kernel"] = kernel;
     }
     row
 }

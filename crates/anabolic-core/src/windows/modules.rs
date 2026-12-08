@@ -65,6 +65,15 @@ pub fn process_modules(pid: u32) -> Result<Vec<ModuleInfo>, String> {
 /// Kernel image and drivers, sorted by base. Needs SeDebugPrivilege for the
 /// addresses (they read as zero otherwise).
 pub fn kernel_modules(devices: &DeviceMap) -> Vec<ModuleInfo> {
+    let mut out = loaded_drivers(devices);
+    out.retain(|m| m.base != 0);
+    out.sort_by_key(|m| m.base);
+    out
+}
+
+/// The kernel image and the drivers loaded now, with their files; their
+/// addresses are zero without SeDebugPrivilege.
+pub fn loaded_drivers(devices: &DeviceMap) -> Vec<ModuleInfo> {
     let mut buf = vec![0u64; 64 * 1024];
     let mut returned = 0u32;
     let status = unsafe {
@@ -82,7 +91,7 @@ pub fn kernel_modules(devices: &DeviceMap) -> Vec<ModuleInfo> {
     let count = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
     // RTL_PROCESS_MODULE_INFORMATION is 296 bytes, starting at offset 8.
     const ENTRY: usize = 296;
-    let mut out: Vec<ModuleInfo> = (0..count)
+    (0..count)
         .filter_map(|i| {
             let e = bytes.get(8 + i * ENTRY..8 + (i + 1) * ENTRY)?;
             let base = u64::from_le_bytes(e[16..24].try_into().unwrap());
@@ -93,16 +102,14 @@ pub fn kernel_modules(devices: &DeviceMap) -> Vec<ModuleInfo> {
             let nt_path = String::from_utf8_lossy(&full[..end]).to_string();
             let name = String::from_utf8_lossy(&full[name_offset.min(end)..end]).to_string();
             let path = devices.to_dos_path(&nt_path).unwrap_or(nt_path);
-            (base != 0).then(|| ModuleInfo {
+            Some(ModuleInfo {
                 base,
                 size,
                 name: Arc::from(name),
                 path: Arc::from(path),
             })
         })
-        .collect();
-    out.sort_by_key(|m| m.base);
-    out
+        .collect()
 }
 
 /// Exported names of a PE image on disk, by RVA (sorted).
