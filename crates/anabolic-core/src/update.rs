@@ -185,8 +185,8 @@ pub enum Cargo {
     /// Built in a target folder, which cargo marks with CACHEDIR.TAG:
     /// updated from its source (git pull, then cargo build).
     Built,
-    /// Put in cargo's bin folder by `cargo install` or cargo-binstall,
-    /// which keep the list of what they installed beside it.
+    /// Put in cargo's bin folder by `cargo install`, which keeps the list
+    /// of what it installed beside it.
     Installed,
 }
 

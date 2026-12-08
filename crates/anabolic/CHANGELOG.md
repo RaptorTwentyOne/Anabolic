@@ -4,6 +4,11 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
+## Unreleased
+
+- **Not on crates.io.** Anabolic is released here only, with its
+  installer and zips; the notes of 0.8.0 said otherwise.
+
 ## 0.8.0 (2026-11-14)
 
 Most of the small tools a power user downloads one by one, inside
@@ -180,10 +185,6 @@ without saying so. Anabolic's own memory no longer grows over days.
   page offers to scan it again; the drive's changes are followed only
   while the page is on screen, and picked up where they stopped. Notices
   no longer pile up while the window is hidden.
-- **On crates.io.** `cargo install anabolic` builds and installs Anabolic
-  and anabolic-cli; on Windows `cargo binstall anabolic` takes the release
-  build instead. A copy installed with cargo says so under Settings →
-  Updates and is updated with cargo, not replaced by a release.
 
 ## 0.7.1 (2026-11-06)
 

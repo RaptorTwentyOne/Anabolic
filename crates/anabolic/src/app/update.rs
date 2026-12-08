@@ -343,8 +343,8 @@ impl App {
             let (title, text) = match self.update.cargo {
                 Some(anabolic_core::update::Cargo::Installed) => (
                     "Installed with cargo",
-                    "This copy was installed with cargo: `cargo install anabolic` (or `cargo \
-                     binstall anabolic`) updates it, not the releases.",
+                    "This copy was installed with `cargo install`: cargo updates it, not the \
+                     releases.",
                 ),
                 _ => (
                     "Built from source",
