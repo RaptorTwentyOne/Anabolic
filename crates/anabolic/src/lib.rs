@@ -595,7 +595,6 @@ fn activated() {
     }
 }
 
-/// Where Anabolic keeps its own files (stall log, history): the user's
 /// The first window size; debug builds take ANABOLIC_SCREENSHOT_SIZE=WxH,
 /// so a self-screenshot can show a tall details pane.
 fn window_size() -> [f32; 2] {
@@ -611,6 +610,7 @@ fn window_size() -> [f32; 2] {
     }
 }
 
+/// Where Anabolic keeps its own files (stall log, history):
 /// %LOCALAPPDATA%\Anabolic on Windows, $XDG_DATA_HOME/anabolic (usually
 /// ~/.local/share/anabolic) on Linux, or ANABOLIC_DATA_DIR for a test
 /// instance.
