@@ -330,10 +330,13 @@ fn drm_fds(pid: u32) -> Vec<u32> {
         .collect()
 }
 
+/// `_snapshot` is the collector's (Windows names its processes from it);
+/// here each process' open files under /dev/dri are read anyway.
 pub(crate) fn spawn_process_sampler(
     sampler: &GpuSampler,
     out: Arc<ArcSwap<GpuProcessMap>>,
     interval_ms: Arc<AtomicU64>,
+    _snapshot: Arc<ArcSwap<crate::model::Snapshot>>,
 ) {
     if sampler.adapters.is_empty() {
         return;

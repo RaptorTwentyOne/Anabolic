@@ -115,7 +115,7 @@ impl Collector {
         )));
         let gpu_procs = Arc::new(ArcSwap::from_pointee(GpuProcessMap::new()));
         let interval_ms = Arc::new(AtomicU64::new(config.interval.as_millis() as u64));
-        gpu::spawn_process_sampler(&gpu, gpu_procs.clone(), interval_ms.clone());
+        gpu::spawn_process_sampler(&gpu, gpu_procs.clone(), interval_ms.clone(), latest.clone());
         let (commands, command_rx) = unbounded();
         let (details_tx, details) = unbounded();
         let enrich = enrich::spawn(details_tx);

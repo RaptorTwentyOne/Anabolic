@@ -21,11 +21,12 @@ use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2,
     D3DKMT_NODEMETADATA, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS,
     D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE,
-    D3DKMT_QUERYSTATISTICS_PROCESS_NODE, D3DKMT_QUERYSTATISTICS_SEGMENT,
-    D3DKMT_QUERYSTATISTICS_TYPE, D3DKMT_WDDM_2_7_CAPS, D3DKMTCloseAdapter, D3DKMTEnumAdapters2,
-    D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics, KMTQAITYPE_ADAPTERADDRESS,
-    KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERPERFDATA_CAPS, KMTQAITYPE_ADAPTERTYPE,
-    KMTQAITYPE_NODEMETADATA, KMTQAITYPE_WDDM_2_7_CAPS, KMTQUERYADAPTERINFOTYPE,
+    D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER, D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+    D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMT_QUERYSTATISTICS_TYPE, D3DKMT_WDDM_2_7_CAPS,
+    D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics,
+    KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERPERFDATA_CAPS,
+    KMTQAITYPE_ADAPTERTYPE, KMTQAITYPE_NODEMETADATA, KMTQAITYPE_WDDM_2_7_CAPS,
+    KMTQUERYADAPTERINFOTYPE,
 };
 use windows::Win32::Foundation::{HANDLE, LUID};
 use windows::Win32::Graphics::Dxgi::{
@@ -34,11 +35,10 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
-use windows::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_INFORMATION};
 use windows::core::{PCSTR, s, w};
 
-use crate::model::ProcKey;
+use crate::model::{ProcKey, Snapshot};
 use crate::sensors::{Sensor, SensorKind};
 use crate::util::{OwnedHandle, filetime_to_i64, from_wide};
 
@@ -615,11 +615,13 @@ struct Tracked {
 
 /// Starts the per-process GPU sampler. It holds a query handle to every
 /// process and drops it as soon as the process exits, so it never keeps
-/// zombies alive itself.
+/// zombies alive itself. The processes are the collector's latest snapshot:
+/// enumerating them again here cost as much as the collector's own scan.
 pub(crate) fn spawn_process_sampler(
     sampler: &GpuSampler,
     out: Arc<ArcSwap<GpuProcessMap>>,
     interval_ms: Arc<AtomicU64>,
+    snapshot: Arc<ArcSwap<Snapshot>>,
 ) {
     let targets = sampler.targets();
     if targets.is_empty() {
@@ -632,7 +634,6 @@ pub(crate) fn spawn_process_sampler(
                 crate::hardening::ThreadPriority::BelowNormal,
             );
             let mut tracked: HashMap<u32, Tracked> = HashMap::new();
-            let mut pids = vec![0u32; 4096];
             let mut last = Instant::now();
             loop {
                 thread::sleep(Duration::from_millis(
@@ -642,18 +643,12 @@ pub(crate) fn spawn_process_sampler(
                 let elapsed = (now - last).as_nanos() as f64 / 100.0;
                 last = now;
 
-                let mut bytes = 0u32;
-                if !unsafe {
-                    K32EnumProcesses(pids.as_mut_ptr(), (pids.len() * 4) as u32, &mut bytes)
-                }
-                .as_bool()
-                {
-                    continue;
-                }
-                let live: Vec<u32> = pids[..bytes as usize / 4]
+                let live: Vec<u32> = snapshot
+                    .load()
+                    .processes
                     .iter()
-                    .copied()
-                    .filter(|&p| p > 4)
+                    .filter(|p| p.exited_at == 0 && p.key.pid > 4)
+                    .map(|p| p.key.pid)
                     .collect();
                 let alive: std::collections::HashSet<u32> = live.iter().copied().collect();
                 // A handle kept to a process that is ending would itself keep
@@ -702,6 +697,21 @@ pub(crate) fn spawn_process_sampler(
                 for t in tracked.values_mut() {
                     let mut busiest = 0f32;
                     for (a, &(luid, nodes)) in targets.iter().enumerate() {
+                        // Most processes never open a GPU, and asking each of
+                        // their engines was ~25,000 refused calls a second
+                        // here. One question per adapter says whether to ask
+                        // the engines.
+                        if query(
+                            D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER,
+                            luid,
+                            t.handle.raw(),
+                            0,
+                        )
+                        .is_none()
+                        {
+                            t.prev[a].fill(-1);
+                            continue;
+                        }
                         for node in 0..nodes {
                             let Some(q) = query(
                                 D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
