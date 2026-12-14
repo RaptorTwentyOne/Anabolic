@@ -873,7 +873,10 @@ mod tests {
         std::fs::write(&path, b"held").unwrap();
         // The child inherits the open file as its stdin and sits on it.
         let mut child = std::process::Command::new("cmd")
-            .args(["/c", "%SystemRoot%\\System32\\PING.EXE -n 6 127.0.0.1 >nul"])
+            .args([
+                "/c",
+                "%SystemRoot%\\System32\\PING.EXE -n 30 127.0.0.1 >nul",
+            ])
             .stdin(std::fs::File::open(&path).unwrap())
             .spawn()
             .unwrap();
@@ -887,9 +890,10 @@ mod tests {
                 .any(|m| m.pid == pid && m.name.ends_with(&marker))
         };
         // A busy machine (the whole test run at once) can leave a file's
-        // name unread in time: a few looks before it counts as missed.
+        // name unread in time: looks for up to ten seconds before it counts
+        // as missed.
         let mut report = find_handles(&marker, &[], &types, &DeviceMap::build()).unwrap();
-        for _ in 0..4 {
+        for _ in 0..20 {
             if found(&report) {
                 break;
             }

@@ -388,15 +388,31 @@ mod tests {
     #[test]
     fn maps_a_childs_memory() {
         let mut child = std::process::Command::new("cmd")
-            .args(["/c", "%SystemRoot%\\System32\\PING.EXE -n 6 127.0.0.1 >nul"])
+            .args([
+                "/c",
+                "%SystemRoot%\\System32\\PING.EXE -n 30 127.0.0.1 >nul",
+            ])
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(500));
         let key = ProcKey {
             pid: child.id(),
             create_time: 0,
         };
-        let map = read(key);
+        // Until its program shows: on a busy machine a child can take
+        // seconds to start.
+        let has_cmd = |map: &MemoryMap| {
+            map.allocations
+                .iter()
+                .any(|a| a.kind == Kind::Image && a.detail.to_lowercase().ends_with("cmd.exe"))
+        };
+        let mut map = read(key);
+        for _ in 0..20 {
+            if map.as_ref().is_ok_and(has_cmd) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            map = read(key);
+        }
         let _ = child.kill();
         let _ = child.wait();
         let map = map.unwrap();
@@ -408,7 +424,16 @@ mod tests {
                 .iter()
                 .any(|a| a.kind == Kind::Image && a.detail.to_lowercase().ends_with(name))
         };
-        assert!(image("cmd.exe"), "its program is mapped");
+        assert!(
+            image("cmd.exe"),
+            "its program is mapped: {:?}",
+            map.allocations
+                .iter()
+                .filter(|a| a.kind == Kind::Image)
+                .map(|a| &a.detail)
+                .take(8)
+                .collect::<Vec<_>>()
+        );
         assert!(image("ntdll.dll"));
         assert!(map.allocations.iter().any(|a| a.kind == Kind::Heap));
         assert!(map.allocations.iter().any(|a| a.kind == Kind::Stack));

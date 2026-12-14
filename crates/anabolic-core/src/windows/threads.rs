@@ -359,23 +359,35 @@ mod tests {
             ])
             .spawn()
             .expect("spawn cmd");
-        std::thread::sleep(Duration::from_millis(500));
+        // Until its stack can be read: on a busy machine a child can take
+        // seconds to start.
         let mut scanner = crate::scan::ProcessScanner::new();
-        scanner.refresh().unwrap();
-        let entry = scanner
-            .entries()
-            .find(|e| e.pid() == child.id())
-            .expect("child listed");
-        let key = ProcKey {
-            pid: child.id(),
-            create_time: entry.spi.CreateTime,
+        let mut read = || {
+            scanner.refresh().unwrap();
+            let entry = scanner
+                .entries()
+                .find(|e| e.pid() == child.id())
+                .expect("child listed");
+            let key = ProcKey {
+                pid: child.id(),
+                create_time: entry.spi.CreateTime,
+            };
+            let tid = entry
+                .threads()
+                .next()
+                .map(|t| t.info.ClientId.UniqueThread as u32)
+                .expect("a thread");
+            (tid, call_stack(key, tid, &mut Symbolizer::default()))
         };
-        let tid = entry
-            .threads()
-            .next()
-            .map(|t| t.info.ClientId.UniqueThread as u32)
-            .expect("a thread");
-        let report = call_stack(key, tid, &mut Symbolizer::default()).expect("stack");
+        let (mut tid, mut stack) = (0, Err(String::new()));
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(500));
+            (tid, stack) = read();
+            if stack.as_ref().is_ok_and(|r| !r.frames.is_empty()) {
+                break;
+            }
+        }
+        let report = stack.expect("stack");
         assert!(!report.frames.is_empty());
         let named = report
             .frames
