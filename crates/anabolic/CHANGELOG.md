@@ -4,7 +4,11 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
-## Unreleased
+## 0.8.2 (2026-12-14)
+
+Lighter on the PC it watches: less processor time, and no longer a
+gigabyte a day written to disk. The checkup names programs that keep
+drawing behind the one in front.
 
 - **Lighter on the PC it watches.** Measured on a PC with 600 processes,
   where it kept a core about 9 % busy on Overview:
