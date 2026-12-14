@@ -309,7 +309,13 @@ impl FrameTracer {
     /// `kernel`: also follow programs that present without DXGI or
     /// Direct3D 9 (Vulkan, OpenGL), through DxgKrnl.
     pub fn start(kernel: bool) -> Result<Self, String> {
-        let session = Session::start("Anabolic-Frames", 0, 0)?;
+        Self::start_as("Anabolic-Frames", kernel)
+    }
+
+    /// Like `start`, as a session of another name: starting one stops any
+    /// of its own name, so a second watcher needs one of its own.
+    pub fn start_as(name: &str, kernel: bool) -> Result<Self, String> {
+        let session = Session::start(name, 0, 0)?;
         session.enable_ids(
             &DXGI,
             LEVEL_VERBOSE,

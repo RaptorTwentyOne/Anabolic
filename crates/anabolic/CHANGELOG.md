@@ -4,6 +4,33 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
+## Unreleased
+
+- **Lighter on the PC it watches.** Measured on a PC with 600 processes,
+  where it kept a core about 9 % busy on Overview:
+  - The GPU column asked every engine of every GPU about every process,
+    about 25,000 questions a second, nearly all refused, and listed the
+    processes a second time to do it. It asks each process once per GPU
+    whether it uses it, and takes the list from the collector: from about
+    29 ms of work a second to 4.
+  - The window's state was written to disk every 30 seconds, 400 KB each
+    time, over a gigabyte a day: egui's memory held every tooltip and
+    scroll position ever shown, so it was never the same twice. Those are
+    no longer kept; the file is written when something kept changes (a
+    column's width, the zoom), a couple of kilobytes.
+  - Devices and Checkup read everything again every 30 seconds and every 5
+    minutes while their page was the one chosen, even with the window
+    minimized or closed into the notification area. That now needs the
+    window on screen; otherwise every 10 minutes and every hour.
+  - A minimized window draws nothing, as one closed into the notification
+    area already did.
+- **Checkup: drawing in the background.** Programs that keep drawing
+  frames while another one is in front (an animation or a video nobody is
+  looking at), named after the program they draw for: msedgewebview2.exe
+  for the app that hosts it, a browser's GPU process for the browser.
+  Watched for 4 seconds through the graphics runtimes' events, as the
+  Stutters page does.
+
 ## 0.8.1 (2026-12-08)
 
 Ctrl+K goes anywhere by typing, a blue screen's dump names the driver

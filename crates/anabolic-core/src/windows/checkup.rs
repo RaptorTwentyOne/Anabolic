@@ -52,7 +52,120 @@ pub fn checks() -> Vec<Check> {
     out.extend(ethernet());
     out.extend(mouse());
     out.extend(timer());
+    out.extend(drawing());
     out
+}
+
+/// How long `drawing` watches.
+const DRAWING_WATCH: std::time::Duration = std::time::Duration::from_secs(4);
+/// Frames a second that count as drawing all the time.
+const DRAWING_FPS: f32 = 20.0;
+
+/// Programs that keep drawing frames while another one is in front: an
+/// animation, a video or a page nobody is looking at keeps the graphics
+/// card busy, costs power and can take frames from a game. Watched for a
+/// few seconds through the graphics runtimes' own events, as the Stutters
+/// page does: no program is opened.
+fn drawing() -> Option<Check> {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    let mut tracer = crate::frames::FrameTracer::start_as("Anabolic-Drawing", true).ok()?;
+    std::thread::sleep(DRAWING_WATCH);
+    let mut scanner = crate::scan::ProcessScanner::new();
+    scanner.refresh().ok()?;
+    // pid -> (parent, file name)
+    let procs: HashMap<u32, (u32, String)> = scanner
+        .entries()
+        .map(|e| {
+            let image = e.image();
+            let name = image.rsplit('\\').next().unwrap_or(&image).to_string();
+            (e.pid(), (e.sample().ppid, name))
+        })
+        .collect();
+    let stats = tracer.take(|pid| procs.get(&pid).map(|(_, n)| Arc::from(n.as_str())));
+    drop(tracer);
+    let front = crate::foreground::front().map(|f| owner(&procs, f.pid));
+    let mut seen: Vec<(String, f32)> = Vec::new();
+    for p in &stats.processes {
+        let name = &*p.name;
+        if p.fps < DRAWING_FPS || name.eq_ignore_ascii_case("dwm.exe") {
+            continue;
+        }
+        let app = owner(&procs, p.pid);
+        if Some(app) == front || p.window.as_ref().is_some_and(|w| w.foreground) {
+            continue;
+        }
+        let app_name = procs.get(&app).map_or(name, |(_, n)| n.as_str());
+        let label = if app_name.eq_ignore_ascii_case(name) {
+            name.to_string()
+        } else {
+            format!("{name} for {app_name}")
+        };
+        match seen.iter_mut().find(|(l, _)| *l == label) {
+            Some(entry) => entry.1 = entry.1.max(p.fps),
+            None => seen.push((label, p.fps)),
+        }
+    }
+    seen.sort_by(|a, b| b.1.total_cmp(&a.1));
+    Some(if seen.is_empty() {
+        Check::new(
+            "drawing-in-background",
+            Area::Graphics,
+            "Drawing in the background",
+            Verdict::Good,
+            "Only the program in front draws all the time",
+            "",
+        )
+    } else {
+        let now = seen
+            .iter()
+            .enumerate()
+            .map(|(i, (label, fps))| {
+                if i == 0 {
+                    format!("{label}, {fps:.0} frames a second")
+                } else {
+                    format!("{label}, {fps:.0}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        Check::new(
+            "drawing-in-background",
+            Area::Graphics,
+            "Drawing in the background",
+            Verdict::Consider,
+            now,
+            "Each kept drawing while another program was in front: an animation, a video or \
+a page nobody is looking at. That keeps the graphics card and its power busy for nothing on \
+screen, and a game in front can lose a few frames to it. A window minimized or closed usually \
+stops drawing.",
+        )
+        .fix(Fix::Hand(
+            "Minimize or close its window, or turn its animations off".into(),
+        ))
+    })
+}
+
+/// The program a drawing process belongs to: up through parents of the same
+/// name (a browser's GPU process is the browser's child), and from WebView2,
+/// which draws for another program, to that program.
+fn owner(procs: &std::collections::HashMap<u32, (u32, String)>, pid: u32) -> u32 {
+    let mut at = pid;
+    for _ in 0..16 {
+        let Some((parent, name)) = procs.get(&at) else {
+            break;
+        };
+        let Some((_, parent_name)) = procs.get(parent) else {
+            break;
+        };
+        if parent_name.eq_ignore_ascii_case(name) || name.eq_ignore_ascii_case("msedgewebview2.exe")
+        {
+            at = *parent;
+        } else {
+            break;
+        }
+    }
+    at
 }
 
 /// The timer's resolution, and the program whose request set it.

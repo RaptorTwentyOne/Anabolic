@@ -157,7 +157,8 @@ including parents that already exited.
   is sold at (EXPO/XMP off) or on one channel, a graphics card or drive on
   fewer PCIe lanes than it has, Resizable BAR, background recording, a
   monitor below its refresh rate, a cable that holds a gigabit port to
-  100 Mbps, the power plan, and more, each with where to change it.
+  100 Mbps, the power plan, programs that keep drawing frames behind the
+  one in front, and more, each with where to change it.
 
 Windows lets only drivers read the processor's own temperature sensors, so
 there Anabolic shows the processor's power from its energy meter, the
