@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <sub>Windows 10 and 11: an installer or a portable zip · Linux x64 · free, no account, no telemetry</sub>
+  <sub>Windows 10 and 11: an installer, a portable zip or <code>winget install RaptorTwentyOne.Anabolic</code> · Linux x64 · free, no account, no telemetry</sub>
 </p>
 
 <p align="center">
@@ -395,8 +395,16 @@ built it.
 
 ### Windows
 
-Windows 10 or 11, x64. Two ways:
+Windows 10 or 11, x64. Three ways:
 
+- **winget** fetches and runs the installer below:
+
+  ```
+  winget install RaptorTwentyOne.Anabolic
+  ```
+
+  It can be a few days behind a release; Anabolic updates itself either
+  way.
 - **The installer** (`anabolic-…-windows-x64.msi`) puts Anabolic in Program
   Files and the Start menu, for every user of the PC, and puts the
   [terminal commands](#terminal-commands) on PATH. Settings → Apps removes
