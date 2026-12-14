@@ -358,8 +358,8 @@ pub struct App {
     /// without one until it is asked for.
     #[cfg(target_os = "linux")]
     away: bool,
-    /// The window's context, for running without the window.
-    #[cfg(target_os = "linux")]
+    /// The window's context: for saving egui's memory, and on Linux for
+    /// running without the window.
     ctx: egui::Context,
 }
 
@@ -895,7 +895,6 @@ impl App {
             wayland: crate::windowless::on_wayland(cc),
             #[cfg(target_os = "linux")]
             away: false,
-            #[cfg(target_os = "linux")]
             ctx: cc.egui_ctx.clone(),
         }
     }
@@ -1426,6 +1425,24 @@ impl App {
     }
 }
 
+fn minimized(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().minimized == Some(true))
+}
+
+/// The window is up and not minimized.
+fn seen(ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+    if minimized(ctx) {
+        return false;
+    }
+    #[cfg(windows)]
+    return window::on_screen(frame);
+    #[cfg(not(windows))]
+    {
+        let _ = frame;
+        true
+    }
+}
+
 /// The flight recorder's setup; None while the history is off.
 fn recorder_config(settings: &Settings) -> Option<RecorderConfig> {
     if !settings.record_history {
@@ -1443,14 +1460,18 @@ impl eframe::App for App {
         self.disk_health.tick(ui.ctx());
         crate::vt::init(ui.ctx());
         self.crashes.tick(ui.ctx());
+        // A page counts as shown only on a window someone can see: Windows
+        // runs the frames of a minimized window, and of one closed into the
+        // notification area, too.
+        let seen = seen(ui.ctx(), frame);
         let devices_shown =
-            self.settings.tab == Tab::Performance && self.perf_view == PerfView::Devices;
+            seen && self.settings.tab == Tab::Performance && self.perf_view == PerfView::Devices;
         self.devices.tick(ui.ctx(), devices_shown);
         let quality_shown = self.settings.tab == Tab::Network
             && self.network.tab == crate::network_page::NetTab::Quality;
         self.network.quality.tick(quality_shown);
         let checkup_shown =
-            self.settings.tab == Tab::Performance && self.perf_view == PerfView::Checkup;
+            seen && self.settings.tab == Tab::Performance && self.perf_view == PerfView::Checkup;
         self.checkup.tick(ui.ctx(), checkup_shown);
         crate::bench::frame(ui.ctx(), frame.info().cpu_usage, self.ui_time);
         let page = match self.settings.tab {
@@ -1525,6 +1546,10 @@ impl eframe::App for App {
         // first time is drawn first.
         #[cfg(windows)]
         if self.hidden && !window::on_screen(frame) {
+            return;
+        }
+        // Minimized: the same, nothing to draw.
+        if minimized(&ctx) {
             return;
         }
         // On screen: no longer hidden, unless `logic` has just hidden it on
@@ -1993,12 +2018,33 @@ impl eframe::App for App {
         crate::session::done();
     }
 
+    /// egui's memory is saved by `save`, without what changes all the time.
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        save_memory(&self.ctx, storage);
         if self.session_only {
             return;
         }
         eframe::set_value(storage, eframe::APP_KEY, &self.settings);
     }
+}
+
+/// egui's memory, kept where eframe keeps it, less two parts that change
+/// with every frame and are not worth keeping: each scroll area's offset
+/// and the place of every tooltip and popup ever shown (hundreds after a
+/// week). With them it changed between any two saves, so eframe wrote the
+/// whole file again every 30 seconds, over a gigabyte a day. Without them
+/// it is written when something kept changes: a column's or a panel's
+/// width, an open section, the zoom.
+fn save_memory(ctx: &egui::Context, storage: &mut dyn eframe::Storage) {
+    let mut memory = ctx.memory(|m| m.clone());
+    memory.data.remove_by_type::<egui::scroll_area::State>();
+    memory.reset_areas();
+    // eframe's own key for it, read back when a window opens.
+    eframe::set_value(storage, "egui", &memory);
 }
 
 impl App {

@@ -178,6 +178,10 @@ impl eframe::App for Held {
         eframe::App::on_exit(&mut *self.app(), gl);
     }
 
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::App::save(&mut *self.app(), storage);
     }
@@ -185,7 +189,7 @@ impl eframe::App for Held {
 
 /// eframe's file of saved state, for saving without a window (eframe saves
 /// only while its window is up). What eframe keeps there, the window's
-/// place and egui's memory, stays as it is.
+/// place, stays as it is.
 struct Saved {
     path: PathBuf,
     kv: HashMap<String, String>,
