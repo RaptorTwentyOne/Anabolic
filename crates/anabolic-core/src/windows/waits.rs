@@ -454,31 +454,49 @@ mod tests {
     /// is "blocked on a thread".
     #[test]
     fn finds_a_thread_waiting_for_another() {
-        let sleeper = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(3)));
-        let waiter = std::thread::spawn(move || sleeper.join().unwrap());
-        std::thread::sleep(Duration::from_millis(300));
-        let report = wait_chains(
-            ProcKey {
-                pid: std::process::id(),
-                create_time: 0,
-            },
-            None,
-            &mut |_, _| true,
-        )
-        .expect("wait chains of our own process");
-        assert!(report.threads >= 3);
-        let waits_on_thread = report.chains.iter().any(|c| {
-            c.links.iter().any(|l| {
-                matches!(
-                    l,
-                    Link::Object {
-                        wait: Wait::Thread,
-                        ..
-                    }
-                )
-            })
+        // The sleeper waits until told, not for a time: on a busy machine
+        // a timed one could be done before the chains were read.
+        let (done, told) = std::sync::mpsc::channel::<()>();
+        let sleeper = std::thread::spawn(move || {
+            let _ = told.recv();
         });
-        assert!(waits_on_thread, "{:#?}", report.chains);
+        let waiter = std::thread::spawn(move || sleeper.join().unwrap());
+        let waits_on_thread = |report: &WaitReport| {
+            report.chains.iter().any(|c| {
+                c.links.iter().any(|l| {
+                    matches!(
+                        l,
+                        Link::Object {
+                            wait: Wait::Thread,
+                            ..
+                        }
+                    )
+                })
+            })
+        };
+        // Until both threads are up and waiting.
+        let mut report = None;
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            let r = wait_chains(
+                ProcKey {
+                    pid: std::process::id(),
+                    create_time: 0,
+                },
+                None,
+                &mut |_, _| true,
+            )
+            .expect("wait chains of our own process");
+            let found = waits_on_thread(&r);
+            report = Some(r);
+            if found {
+                break;
+            }
+        }
+        let report = report.unwrap();
+        assert!(report.threads >= 3);
+        assert!(waits_on_thread(&report), "{:#?}", report.chains);
+        done.send(()).unwrap();
         waiter.join().unwrap();
     }
 

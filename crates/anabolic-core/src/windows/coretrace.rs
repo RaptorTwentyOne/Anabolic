@@ -131,18 +131,35 @@ mod tests {
         let tracer = CoreTracer::start(cpus).expect("could not start the trace");
         std::thread::sleep(Duration::from_millis(300));
         let _ = tracer.take();
-        // The thread is gone before anyone could scan it.
+        // The thread is gone before anyone could scan it. It spins until it
+        // has had a second of processor time: on a busy machine that takes
+        // longer, and a count by the clock came up short.
         let busy = std::thread::spawn(|| {
-            let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
-            let until = Instant::now() + Duration::from_millis(1500);
+            use windows::Win32::Foundation::FILETIME;
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, GetCurrentThreadId, GetThreadTimes,
+            };
+            let cpu_ms = || {
+                let [mut a, mut b, mut kernel, mut user] = [FILETIME::default(); 4];
+                unsafe {
+                    GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut kernel, &mut user)
+                }
+                .unwrap();
+                let ticks = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+                (ticks(kernel) + ticks(user)) / 10_000
+            };
+            let tid = unsafe { GetCurrentThreadId() };
+            let give_up = Instant::now() + Duration::from_secs(20);
             let mut x = 0u64;
-            while Instant::now() < until {
-                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+            while cpu_ms() < 1000 && Instant::now() < give_up {
+                for _ in 0..100_000 {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                }
             }
             std::hint::black_box(x);
-            tid
+            (tid, cpu_ms())
         });
-        let tid = busy.join().unwrap();
+        let (tid, cpu_ms) = busy.join().unwrap();
         std::thread::sleep(Duration::from_millis(1500));
         let taken = tracer.take();
         let samples: u32 = taken
@@ -152,9 +169,11 @@ mod tests {
             .filter(|(t, _)| *t == tid)
             .map(|(_, n)| n)
             .sum();
+        // A sample a millisecond while it ran.
+        let (low, high) = (cpu_ms * 3 / 4, cpu_ms * 5 / 4 + 50);
         assert!(
-            samples > 1000 && samples < 2000,
-            "busy thread got {samples} samples (~ms)"
+            (low..=high).contains(&(samples as u64)),
+            "busy thread got {samples} samples for {cpu_ms} ms of processor time"
         );
         assert_eq!(
             taken.owners.get(&tid),
