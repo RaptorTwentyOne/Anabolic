@@ -81,6 +81,9 @@ struct Moment {
     top: Vec<(u32, Arc<str>, f32)>,
     /// Processes that started during it.
     started: Vec<Arc<str>>,
+    /// Processes keeping part of their video memory in system memory, as
+    /// a card's was full: pid, name, bytes.
+    spilling: Vec<(u32, Arc<str>, u64)>,
 }
 
 #[derive(Default)]
@@ -131,6 +134,14 @@ impl StuttersPage {
             .map(|p| p.name.clone())
             .take(4)
             .collect();
+        let mut spilling: Vec<(u32, Arc<str>, u64)> = snap
+            .processes
+            .iter()
+            .filter(|p| p.gpu_spilled > 0 && p.state != ProcState::Exited)
+            .map(|p| (p.pid, p.name.clone(), p.gpu_spilled))
+            .collect();
+        spilling.sort_by_key(|s| std::cmp::Reverse(s.2));
+        spilling.truncate(3);
         self.moments.push_back(Moment {
             at: SystemTime::now(),
             interval: snap.interval,
@@ -138,6 +149,7 @@ impl StuttersPage {
             disk: snap.system.disk_read_rate + snap.system.disk_write_rate,
             top,
             started,
+            spilling,
         });
         while self.moments.len() > MOMENTS {
             self.moments.pop_front();
@@ -432,6 +444,22 @@ fn explain(s: &Stutter, page: &StuttersPage, latency: Option<&LatencyStats>) -> 
         }
     }
     if let Some(m) = page.moment(s.at) {
+        // Video memory full: what the card reads from system memory instead
+        // comes across PCIe, many times slower.
+        match m.spilling.iter().find(|(pid, _, _)| *pid == s.pid) {
+            Some((_, _, bytes)) => parts.push(format!(
+                "video memory full: {} of its own in system memory",
+                fmt::bytes(*bytes)
+            )),
+            None => {
+                if let Some((_, name, bytes)) = m.spilling.first() {
+                    parts.push(format!(
+                        "video memory full: {name} keeps {} in system memory",
+                        fmt::bytes(*bytes)
+                    ));
+                }
+            }
+        }
         if !m.started.is_empty() {
             parts.push(format!(
                 "{} started",

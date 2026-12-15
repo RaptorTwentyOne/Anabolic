@@ -137,6 +137,9 @@ pub enum CrashKind {
     /// A driver, mostly the display driver, stopped responding and was
     /// reset, or a device's driver failed and Windows recovered.
     DriverReset,
+    /// The graphics driver logged an error on the GPU (NVIDIA's Xid
+    /// errors); a burst of them is one.
+    GpuError,
     /// The whole system stopped (a blue screen).
     StopError,
 }
@@ -149,6 +152,7 @@ impl CrashKind {
             CrashKind::Stall => "Stopped responding a while",
             CrashKind::Leak => "Thought to leak",
             CrashKind::DriverReset => "Driver reset",
+            CrashKind::GpuError => "GPU error",
             CrashKind::StopError => "Stop error",
         }
     }
@@ -292,6 +296,10 @@ pub fn signal_name(signal: u32) -> Option<&'static str> {
 /// A crash's cause in words: the exception or signal, or its code.
 pub fn cause(c: &Crash) -> Option<String> {
     let code = c.code?;
+    // Its detail says it: the code is the driver's event id.
+    if c.kind == CrashKind::GpuError {
+        return None;
+    }
     if c.kind == CrashKind::StopError {
         let code = crate::kdump::plain_code(code);
         return Some(match stop_words(code) {

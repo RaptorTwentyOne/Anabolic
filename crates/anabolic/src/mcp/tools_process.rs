@@ -29,8 +29,8 @@ use crate::settings::McpKind;
 pub struct ListArgs {
     /// Only processes whose name contains this (any case), or whose PID it is.
     pub filter: Option<String>,
-    /// Order: cpu (default), memory, disk, network, gpu, io, handles, threads,
-    /// name, pid or started (newest first).
+    /// Order: cpu (default), memory, disk, network, gpu, vram (GPU memory),
+    /// io, handles, threads, name, pid or started (newest first).
     pub sort: Option<String>,
     /// At most this many (default 40, at most 500).
     pub limit: Option<u32>,
@@ -60,6 +60,7 @@ fn order_value(p: &ProcessInfo, sort: &str) -> f64 {
         "disk" => p.disk_read_rate + p.disk_write_rate,
         "network" => p.net_rx_rate + p.net_tx_rate,
         "gpu" => p.gpu as f64,
+        "vram" | "gpu_memory" => p.gpu_dedicated as f64,
         "io" => p.io_total_rate(),
         "handles" => p.handles as f64,
         "threads" => p.threads as f64,
@@ -302,6 +303,10 @@ impl AnabolicMcp {
             .find(|h| h.pid == pid)
             .map(|h| &h.title);
         let mut out = json::process_counters(&p);
+        let gpus = json::process_gpus(&snap, key);
+        if !gpus.is_empty() {
+            out["gpus"] = json!(gpus);
+        }
         out["user"] = json!(details.user);
         out["file"] = json!({
             "path": details.path,

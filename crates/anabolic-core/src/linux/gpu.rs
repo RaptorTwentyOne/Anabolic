@@ -245,6 +245,7 @@ impl GpuSampler {
                     dedicated_total,
                     shared_used: measured.shared,
                     shared_total: 0,
+                    ..Default::default()
                 }
             })
             .collect()
@@ -388,7 +389,9 @@ pub(crate) fn spawn_process_sampler(
                             listed: now,
                         };
                     }
-                    let mut share = 0.0f64;
+                    // Its use of each GPU: busiest engine, memory there
+                    // and in system memory.
+                    let mut per: Vec<ProcAdapter> = Vec::new();
                     for fd in &entry.drm {
                         let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}"))
                         else {
@@ -409,6 +412,18 @@ pub(crate) fn spawn_process_sampler(
                         };
                         memory[at].0 += client.resident_local;
                         memory[at].1 += client.resident_system;
+                        let mine = match per.iter().position(|a| a.gpu == at) {
+                            Some(i) => &mut per[i],
+                            None => {
+                                per.push(ProcAdapter {
+                                    gpu: at,
+                                    ..Default::default()
+                                });
+                                per.last_mut().unwrap()
+                            }
+                        };
+                        mine.dedicated += client.resident_local;
+                        mine.shared += client.resident_system;
                         if let Some(prev) = before.get(&key) {
                             for (e, engine) in adapters[at].engines.iter().enumerate() {
                                 let (Some(&(busy, total)), Some(&(busy0, total0))) =
@@ -426,18 +441,22 @@ pub(crate) fn spawn_process_sampler(
                                     busy.saturating_sub(busy0) as f64 / (span * capacity as f64)
                                 };
                                 per_engine[at][e] += used;
-                                share = share.max(used);
+                                mine.usage = mine.usage.max((used * 100.0).min(100.0) as f32);
                             }
                         }
                         seen.insert(key, client.busy);
                     }
-                    if share > 0.0 {
+                    let mut used = ProcGpu::default();
+                    for a in per {
+                        used.add(a);
+                    }
+                    if !used.is_empty() {
                         shares.insert(
                             ProcKey {
                                 pid,
                                 create_time: stat.create_time(),
                             },
-                            (share * 100.0).min(100.0) as f32,
+                            used,
                         );
                     }
                 }
@@ -451,8 +470,18 @@ pub(crate) fn spawn_process_sampler(
                                     pid,
                                     create_time: stat.create_time(),
                                 };
-                                let s = shares.entry(key).or_default();
-                                *s = s.max(sm);
+                                // NVIDIA's driver tells the engine share
+                                // through NVML, not fdinfo.
+                                let used = shares.entry(key).or_default();
+                                match used.adapters.iter_mut().find(|a| a.gpu == i) {
+                                    Some(a) => a.usage = a.usage.max(sm),
+                                    None => used.adapters.push(ProcAdapter {
+                                        gpu: i,
+                                        usage: sm,
+                                        ..Default::default()
+                                    }),
+                                }
+                                used.usage = used.usage.max(sm);
                             }
                         }
                     }

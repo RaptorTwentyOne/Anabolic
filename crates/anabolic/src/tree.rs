@@ -404,6 +404,9 @@ pub fn aggregate(procs: &[ProcessInfo], members: &[u32]) -> ProcessInfo {
         a.context_switches_delta += p.context_switches_delta;
         a.handles_per_min += p.handles_per_min;
         a.gpu += p.gpu;
+        a.gpu_dedicated += p.gpu_dedicated;
+        a.gpu_shared += p.gpu_shared;
+        a.gpu_spilled += p.gpu_spilled;
         a.net_rx_rate += p.net_rx_rate;
         a.net_tx_rate += p.net_tx_rate;
         a.net_rx_total += p.net_rx_total;
@@ -600,6 +603,8 @@ pub fn compare(a: &ProcessInfo, b: &ProcessInfo, input: &BuildInput<'_>) -> Orde
         Col::Disk => f(a.disk_total_rate(), b.disk_total_rate()),
         Col::Io => f(a.io_total_rate(), b.io_total_rate()),
         Col::Gpu => f(a.gpu as f64, b.gpu as f64),
+        Col::GpuMemory => a.gpu_dedicated.cmp(&b.gpu_dedicated),
+        Col::GpuShared => a.gpu_shared.cmp(&b.gpu_shared),
         Col::Net => f(a.net_total_rate(), b.net_total_rate()),
         Col::Threads => a.threads.cmp(&b.threads),
         Col::Handles => a.handles.cmp(&b.handles),

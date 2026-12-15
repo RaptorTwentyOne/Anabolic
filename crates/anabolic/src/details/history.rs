@@ -147,6 +147,7 @@ pub fn tab(ui: &mut Ui, view: &mut HistoryView, name: &str, recording: bool) {
     let memory = |r: &ProgramRecord| r.private as f64;
     let disk = |r: &ProgramRecord| r.disk.max(r.io) as f64 / r.secs.max(1.0) as f64;
     let net = |r: &ProgramRecord| r.net as f64 / r.secs.max(1.0) as f64;
+    let gpu_memory = |r: &ProgramRecord| r.gpu_memory as f64;
     chart(ui, &shown, from, now, "CPU", theme::CPU, &cpu, &|v| {
         format!("{v:.1} %")
     });
@@ -180,6 +181,18 @@ pub fn tab(ui: &mut Ui, view: &mut HistoryView, name: &str, recording: bool) {
         &net,
         &|v| fmt::rate_always(v),
     );
+    if shown.iter().any(|r| r.gpu_memory > 0) {
+        chart(
+            ui,
+            &shown,
+            from,
+            now,
+            "GPU memory",
+            theme::GPU,
+            &gpu_memory,
+            &|v| fmt::bytes(v as u64),
+        );
+    }
 
     ui.add_space(8.0);
     days(ui, &shown);

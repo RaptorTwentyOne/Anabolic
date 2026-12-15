@@ -116,6 +116,12 @@ pub struct ProcessInfo {
     pub handles_per_min: f32,
     /// Busiest GPU engine share, 0..=100 (sampled on its own thread).
     pub gpu: f32,
+    /// Bytes of GPU memory it holds, on all GPUs: in their own memory, in
+    /// system memory they map, and of the latter what it wanted in a GPU's
+    /// own memory but had to keep out of it, as that was full.
+    pub gpu_dedicated: u64,
+    pub gpu_shared: u64,
+    pub gpu_spilled: u64,
     /// Network bytes per second and totals since Anabolic started (ETW, admin).
     pub net_rx_rate: f64,
     pub net_tx_rate: f64,
@@ -172,6 +178,9 @@ impl ProcessInfo {
             context_switches_delta: 0,
             handles_per_min: 0.0,
             gpu: 0.0,
+            gpu_dedicated: 0,
+            gpu_shared: 0,
+            gpu_spilled: 0,
             net_rx_rate: 0.0,
             net_tx_rate: 0.0,
             net_rx_total: 0,
@@ -350,6 +359,8 @@ pub struct SystemStats {
     pub process_objects: u32,
     pub net: NetStats,
     pub gpus: Vec<AdapterGpuStats>,
+    /// Each process' use of each GPU: engines and memory.
+    pub gpu_processes: Arc<crate::gpu::GpuProcessMap>,
     /// Temperatures, fans and power draw, grouped by device, the
     /// processor's first.
     pub sensors: Vec<crate::sensors::Sensor>,

@@ -52,6 +52,7 @@ pub enum AppSort {
     Disk,
     Network,
     Gpu,
+    GpuMemory,
 }
 
 #[derive(Default)]
@@ -103,6 +104,7 @@ struct App {
     disk: f64,
     net: f64,
     gpu: f32,
+    gpu_memory: u64,
 }
 
 impl App {
@@ -113,6 +115,7 @@ impl App {
             AppSort::Disk => self.disk,
             AppSort::Network => self.net,
             AppSort::Gpu => self.gpu as f64,
+            AppSort::GpuMemory => self.gpu_memory as f64,
         }
     }
 
@@ -144,6 +147,7 @@ fn apps(snap: &Snapshot) -> Vec<App> {
             disk: 0.0,
             net: 0.0,
             gpu: 0.0,
+            gpu_memory: 0,
         });
         if p.private_working_set >= a.biggest {
             a.biggest = p.private_working_set;
@@ -157,6 +161,7 @@ fn apps(snap: &Snapshot) -> Vec<App> {
         a.disk += p.disk_total_rate();
         a.net += p.net_total_rate();
         a.gpu += p.gpu;
+        a.gpu_memory += p.gpu_dedicated;
     }
     by.into_values().collect()
 }
@@ -479,9 +484,19 @@ fn tiles(ui: &mut Ui, input: &Inputs<'_>, apps: &[App], height: f32, out: &mut V
     if let Some(((i, gpu), gh)) = busiest_gpu {
         tiles.push(Tile {
             title: "GPU",
-            aside: short_gpu_name(&gpu.name),
+            aside: if gpu.dedicated_total > 0 && !gpu.integrated {
+                format!(
+                    "{}  ·  {} of {}",
+                    short_gpu_name(&gpu.name),
+                    fmt::bytes(gpu.dedicated_used),
+                    fmt::bytes(gpu.dedicated_total)
+                )
+            } else {
+                short_gpu_name(&gpu.name)
+            },
             value: format!("{:.0} %", gpu.usage),
-            high: false,
+            // Its memory full: programs keep part of theirs out of it.
+            high: s.gpus.iter().any(|g| g.spilled > 0),
             graph: Graph::new(Some(100.0)).series(&gh.usage, theme::GPU, true),
             view: PerfView::Gpu(i),
             culprit: culprit(AppSort::Gpu, &|a| format!("{:.1} %", a.gpu)),
@@ -953,12 +968,13 @@ fn busiest(
             ui.label(weak("Every process of a program together"));
         },
         |ui| {
-            let numbers: [(&str, f32, Option<AppSort>); 5] = [
+            let numbers: [(&str, f32, Option<AppSort>); 6] = [
                 ("CPU", 64.0, Some(AppSort::Cpu)),
                 ("Memory", 84.0, Some(AppSort::Memory)),
                 ("Disk", 84.0, Some(AppSort::Disk)),
                 ("Network", 84.0, Some(AppSort::Network)),
                 ("GPU", 56.0, Some(AppSort::Gpu)),
+                ("VRAM", 76.0, Some(AppSort::GpuMemory)),
             ];
             let fixed: f32 = numbers.iter().map(|n| n.1).sum::<f32>()
                 + ui.spacing().item_spacing.x * numbers.len() as f32;
@@ -981,7 +997,11 @@ fn busiest(
                         let response = ui
                             .add(Label::new(text).sense(Sense::click()))
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!("Busiest by {} first", title.to_lowercase()));
+                            .on_hover_text(if by == Some(AppSort::GpuMemory) {
+                                "Most video memory first".to_string()
+                            } else {
+                                format!("Busiest by {} first", title.to_lowercase())
+                            });
                         if chosen {
                             ui.label(
                                 widgets::icon(theme::icon::CHEVRON_DOWN, 9.0).color(theme::ACCENT),
@@ -1026,6 +1046,15 @@ fn busiest(
                     );
                     number(ui, numbers[3].1, fmt::rate(app.net));
                     number(ui, numbers[4].1, fmt::cpu(app.gpu));
+                    number(
+                        ui,
+                        numbers[5].1,
+                        if app.gpu_memory > 0 {
+                            fmt::bytes(app.gpu_memory)
+                        } else {
+                            String::new()
+                        },
+                    );
                 });
                 let response = response.on_hover_text(if app.count > 1 {
                     "Its processes in the list; right click for more"

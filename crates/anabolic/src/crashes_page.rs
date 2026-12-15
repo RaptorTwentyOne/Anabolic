@@ -146,7 +146,7 @@ fn ran(ms: u64) -> String {
 fn kind_color(kind: CrashKind) -> egui::Color32 {
     match kind {
         CrashKind::Crash | CrashKind::StopError => theme::BAD,
-        CrashKind::Hang | CrashKind::DriverReset => theme::ELEVATED_TEXT,
+        CrashKind::Hang | CrashKind::DriverReset | CrashKind::GpuError => theme::ELEVATED_TEXT,
         CrashKind::Stall | CrashKind::Leak => theme::TEXT_WEAK,
     }
 }
@@ -284,6 +284,7 @@ fn header(ui: &mut Ui, view: &mut CrashesView, crashes: &Crashes) {
         (CrashKind::Crash, "crashed"),
         (CrashKind::Hang, "hung"),
         (CrashKind::DriverReset, "driver resets"),
+        (CrashKind::GpuError, "GPU errors"),
         (CrashKind::StopError, "stop errors"),
         (CrashKind::Stall, "stalled"),
         (CrashKind::Leak, "thought to leak"),
@@ -626,6 +627,9 @@ fn menu(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) {
 /// What to search the web for: the program, the module and the code; for
 /// a stop, its name and the driver.
 fn search(c: &Crash) -> Option<String> {
+    if c.kind == CrashKind::GpuError {
+        return Some(format!("{} event {}", c.module.as_deref()?, c.code?));
+    }
     if matches!(c.kind, CrashKind::StopError | CrashKind::DriverReset) {
         let mut words = Vec::new();
         if let Some(code) = c.code {
@@ -815,6 +819,14 @@ fn pane(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) -> bool {
             "Windows' resource exhaustion detector saw this program's memory keep growing \
              and took a note. It is a hint, not a proof: a program that holds a lot on \
              purpose looks the same.",
+        );
+    }
+    if c.kind == CrashKind::GpuError {
+        ui.add_space(6.0);
+        panes::weak(
+            ui,
+            "The driver recovered and the system went on. Many at once point at the driver \
+             (a clean reinstall), an overclock or undervolt, the card's power or its heat.",
         );
     }
     if c.kind == CrashKind::DriverReset {

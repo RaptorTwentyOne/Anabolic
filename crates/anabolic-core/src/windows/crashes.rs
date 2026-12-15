@@ -11,8 +11,10 @@
 //! used: its resource exhaustion detector's verdicts that a program leaks
 //! (RADAR_PRE_LEAK), programs that stopped responding a while
 //! (AppHangTransient) and the drivers it had to reset (LiveKernelEvent).
-//! The System log has display driver resets (Display 4101) and stop errors
-//! (WER-SystemErrorReporting 1001). Error Reporting's report folders reach
+//! The System log has display driver resets (Display 4101), the errors
+//! NVIDIA's driver logs on its GPU (nvlddmkm 13 and 153; they come in
+//! bursts, which become one each) and stop errors (WER-SystemErrorReporting
+//! 1001). Error Reporting's report folders reach
 //! further back than the logs and keep its dumps; local crash dumps go to
 //! a folder of their own. The kernel dumps of stop errors (Minidump,
 //! MEMORY.DMP) and of the problems Windows recovered from
@@ -44,6 +46,7 @@ pub fn read() -> Result<Crashes, String> {
         (Provider[@Name='Windows Error Reporting'] and EventID=1001)]]</Select>\
         <Select Path='System'>*[System[\
         (Provider[@Name='Display'] and EventID=4101) or \
+        (Provider[@Name='nvlddmkm'] and (EventID=13 or EventID=153)) or \
         (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001)]]</Select>\
         </Query></QueryList>";
     let events = query(list)?;
@@ -54,6 +57,7 @@ pub fn read() -> Result<Crashes, String> {
     let mut crashes = assemble(&events, &reports, &dumps, since);
     kernel_dumps(&mut crashes, &mut notes);
     crashes.sort_by_key(|c| std::cmp::Reverse(c.at));
+    gpu_bursts(&mut crashes);
     // Error Reporting keeps reports from before the log's start: the
     // records reach back to the older of the two.
     let since = match (since, crashes.last().map(|c| c.at)) {
@@ -66,6 +70,62 @@ pub fn read() -> Result<Crashes, String> {
         since,
         took: started.elapsed(),
     })
+}
+
+/// What NVIDIA's driver means by an event id; it registers no text for
+/// them.
+fn gpu_error_words(id: u32) -> &'static str {
+    match id {
+        13 => {
+            "NVIDIA's driver logged a graphics exception (event 13, an Xid error): the GPU \
+             hit an error running its work"
+        }
+        _ => {
+            "NVIDIA's driver logged an error on the GPU (event 153), often as it recovers \
+             the GPU from one"
+        }
+    }
+}
+
+/// GPU errors closer together than this are one burst.
+const BURST_GAP: i64 = 15 * 60 * SECOND;
+
+/// A driver's GPU errors come by the dozen: each burst becomes one, the
+/// newest, saying how many there were and over how long. `crashes` is
+/// newest first.
+fn gpu_bursts(crashes: &mut Vec<Crash>) {
+    // (its place in `out`, the oldest time in it, how many)
+    type Burst = (usize, i64, u32);
+    fn finish(out: &mut [Crash], burst: Option<Burst>) {
+        if let Some((at, oldest, n)) = burst
+            && n > 1
+        {
+            let c = &mut out[at];
+            let minutes = ((c.at - oldest) / (60 * SECOND)).max(1);
+            let base = c.detail.take().unwrap_or_default();
+            c.detail = Some(format!("{n} errors over {minutes} min. {base}"));
+        }
+    }
+    let mut out: Vec<Crash> = Vec::with_capacity(crashes.len());
+    let mut open: Option<Burst> = None;
+    for c in crashes.drain(..) {
+        if c.kind == CrashKind::GpuError
+            && let Some((at, oldest, n)) = open.as_mut()
+            && out[*at].program == c.program
+            && *oldest - c.at <= BURST_GAP
+        {
+            *oldest = c.at;
+            *n += 1;
+            continue;
+        }
+        if c.kind == CrashKind::GpuError {
+            finish(&mut out, open.take());
+            open = Some((out.len(), c.at, 1));
+        }
+        out.push(c);
+    }
+    finish(&mut out, open);
+    *crashes = out;
 }
 
 /// What Windows Error Reporting kept about one problem: its Report.wer.
@@ -429,6 +489,13 @@ fn assemble(
                      for a moment"
                         .into(),
                 );
+            }
+            ("nvlddmkm", id @ (13 | 153)) => {
+                c.kind = CrashKind::GpuError;
+                c.program = "nvlddmkm.sys".into();
+                c.module = Some("nvlddmkm".into());
+                c.code = Some(id);
+                c.detail = Some(gpu_error_words(id).into());
             }
             ("Microsoft-Windows-WER-SystemErrorReporting", 1001) => {
                 c.kind = CrashKind::StopError;
@@ -894,6 +961,35 @@ fn attached_dump(files: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_errors_in_a_burst_become_one() {
+        let minute = 60 * SECOND;
+        let gpu = |at: i64| Crash {
+            at: at * minute,
+            kind: CrashKind::GpuError,
+            program: "nvlddmkm.sys".into(),
+            detail: Some("an error".into()),
+            ..Default::default()
+        };
+        let other = Crash {
+            at: 50 * minute,
+            program: "a.exe".into(),
+            ..Default::default()
+        };
+        // Newest first: a burst of three five minutes apart, a crash, and
+        // a lone error long before.
+        let mut list = vec![gpu(100), gpu(95), gpu(90), other, gpu(10)];
+        gpu_bursts(&mut list);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].at, 100 * minute);
+        assert_eq!(
+            list[0].detail.as_deref(),
+            Some("3 errors over 10 min. an error")
+        );
+        assert_eq!(list[1].program, "a.exe");
+        assert_eq!(list[2].detail.as_deref(), Some("an error"));
+    }
     use crate::evtlog::parse;
 
     fn xml(provider: &str, id: u32, at: &str, data: &[(&str, &str)]) -> String {

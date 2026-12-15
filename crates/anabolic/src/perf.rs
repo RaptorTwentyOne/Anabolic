@@ -22,10 +22,12 @@ use crate::widgets;
 
 mod cpu;
 mod disk;
+mod gpu;
 mod info;
 mod sensors;
 use cpu::*;
 use disk::*;
+use gpu::*;
 use info::*;
 use sensors::*;
 
@@ -1102,92 +1104,4 @@ fn link_speed(bits: u64) -> String {
         b if b >= 1_000_000_000 => format!("{} Gbps", b / 1_000_000_000),
         b => format!("{} Mbps", b / 1_000_000),
     }
-}
-
-fn gpu(ui: &mut Ui, snap: &Snapshot, index: usize, out: &mut Vec<UiCmd>) {
-    let (Some(g), Some(gh)) = (snap.system.gpus.get(index), snap.history.gpus.get(index)) else {
-        ui.label(RichText::new("No such GPU").color(theme::TEXT_WEAK));
-        return;
-    };
-    title(ui, &format!("GPU {index}"), &g.name);
-    big_graph(
-        ui,
-        Graph::new(Some(100.0)).series(&gh.usage, theme::GPU, true),
-        170.0,
-        &gh.usage,
-        snap,
-        |m| format!("{m:.0} %"),
-    );
-    ui.label(
-        RichText::new("Busiest engine")
-            .small()
-            .color(theme::TEXT_WEAK),
-    );
-    ui.add_space(8.0);
-    let items: Vec<Mini<'_>> = g
-        .engines
-        .iter()
-        .zip(&gh.engines)
-        .map(|(e, ring)| Mini {
-            label: e.name.to_string(),
-            ring,
-            value: e.usage,
-            caption: None,
-        })
-        .collect();
-
-    mini_graphs(ui, &items, theme::GPU, None);
-    ui.add_space(8.0);
-    if g.dedicated_total > 0 {
-        ui.label(
-            RichText::new("Dedicated memory")
-                .small()
-                .color(theme::TEXT_WEAK),
-        );
-        big_graph(
-            ui,
-            Graph::new(Some(g.dedicated_total as f32)).series(&gh.dedicated, theme::MEMORY, true),
-            80.0,
-            &gh.dedicated,
-            snap,
-            |v| fmt::bytes(v as u64),
-        );
-    }
-    if let Some(sensor) = g.temperature_sensor()
-        && !gh.temperature.is_empty()
-    {
-        ui.label(RichText::new("Temperature").small().color(theme::TEXT_WEAK));
-        temperature_graph(ui, snap, &gh.temperature, sensor, theme::GPU, 80.0);
-    }
-    ui.add_space(10.0);
-    let mut items = vec![
-        ("Utilization", RichText::new(format!("{:.1} %", g.usage))),
-        (
-            "Dedicated memory",
-            RichText::new(format!(
-                "{} / {}",
-                fmt::bytes(g.dedicated_used),
-                fmt::bytes(g.dedicated_total)
-            )),
-        ),
-        (
-            "Shared memory",
-            RichText::new(format!(
-                "{} / {}",
-                fmt::bytes(g.shared_used),
-                fmt::bytes(g.shared_total)
-            )),
-        ),
-    ];
-    // What its driver reports: temperatures, fan, power draw.
-    items.extend(g.sensors.iter().map(|s| (&*s.label, reading_text(s))));
-    rich_stats(ui, &items);
-    top(
-        ui,
-        snap,
-        "Top GPU (busiest engine, all GPUs)",
-        |p| p.gpu as f64,
-        |v| format!("{v:.1} %"),
-        out,
-    );
 }

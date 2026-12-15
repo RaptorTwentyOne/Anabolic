@@ -18,19 +18,24 @@
 //! line and the files can be read by eye:
 //!
 //! ```text
-//! B start secs cpu_avg cpu_max mem_used_kb mem_total_kb commit_kb disk_read_kb disk_write_kb disk_active net_rx_kb net_tx_kb gpu_max
-//! P pid cpu_avg cpu_max private_kb io_kb disk_kb net_kb gpu_avg name
+//! B start secs cpu_avg cpu_max mem_used_kb mem_total_kb commit_kb disk_read_kb disk_write_kb disk_active net_rx_kb net_tx_kb gpu_max gpu_mem_kb gpu_spilled_kb
+//! p pid cpu_avg cpu_max private_kb io_kb disk_kb net_kb gpu_avg gpu_mem_kb name
 //! S count pid name    (started in the bucket; pid of the first)
 //! X count pid name    (exited in the bucket)
 //! N count pid name    (not responding in `count` samples of the bucket)
-//! M start secs cpu_avg cpu_max private_kb io_kb disk_kb net_kb gpu_avg count name
+//! m start secs cpu_avg cpu_max private_kb io_kb disk_kb net_kb gpu_avg count gpu_mem_kb name
 //! ```
 //!
-//! An `M` line is one program's minute: all its processes together, by
+//! An `m` line is one program's minute: all its processes together, by
 //! name, so a program can be followed over the days whatever its PIDs. It
 //! is written for the programs that did something that minute, and every
 //! ten minutes for every program holding some memory, so its memory can be
 //! drawn. Readers of the first format skip it.
+//!
+//! Before 0.8.5 the process and program lines had no GPU memory and were
+//! tagged `P` and `M`, and a `B` line ended at gpu_max; both are still
+//! read. (A name ends a line and may hold spaces, so a field could not be
+//! added to the old tags.)
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -62,6 +67,7 @@ const KEEP_CPU: f32 = 0.05;
 const KEEP_IO: u64 = 256 << 10;
 const KEEP_NET: u64 = 64 << 10;
 const KEEP_GPU: f32 = 0.5;
+const KEEP_GPU_MEMORY: u64 = 256 << 20;
 const KEEP_PRIVATE: u64 = 200 << 20;
 /// Every ten minutes, the programs holding this much are kept whatever
 /// they did.
@@ -87,6 +93,8 @@ pub struct ProgramRecord {
     pub gpu_avg: f32,
     /// The most processes it ran at once.
     pub count: u32,
+    /// The most GPU memory its processes held together.
+    pub gpu_memory: u64,
 }
 
 impl ProgramRecord {
@@ -94,7 +102,7 @@ impl ProgramRecord {
         let kb = |b: u64| b / 1024;
         let _ = writeln!(
             out,
-            "M {} {:.0} {:.2} {:.2} {} {} {} {} {:.1} {} {}",
+            "m {} {:.0} {:.2} {:.2} {} {} {} {} {:.1} {} {} {}",
             self.start,
             self.secs,
             self.cpu_avg,
@@ -105,10 +113,24 @@ impl ProgramRecord {
             kb(self.net),
             self.gpu_avg,
             self.count,
+            kb(self.gpu_memory),
             self.name,
         );
     }
 
+    /// A program line, of either format.
+    pub fn from_line(line: &str) -> Option<ProgramRecord> {
+        if let Some(rest) = line.strip_prefix("m ") {
+            let (head, gpu_memory, name) = split_gpu_memory(rest, 10)?;
+            let mut r = Self::parse(&format!("{head} {name}"))?;
+            r.gpu_memory = gpu_memory;
+            Some(r)
+        } else {
+            Self::parse(line.strip_prefix("M ")?)
+        }
+    }
+
+    /// The fields of the first format's `M` line.
     fn parse(rest: &str) -> Option<ProgramRecord> {
         let f: Vec<&str> = rest.splitn(11, ' ').collect();
         if f.len() < 11 {
@@ -127,6 +149,7 @@ impl ProgramRecord {
             gpu_avg: f[8].parse().ok()?,
             count: f[9].parse().ok()?,
             name: Arc::from(f[10]),
+            gpu_memory: 0,
         })
     }
 
@@ -138,7 +161,20 @@ impl ProgramRecord {
             || self.net >= KEEP_NET
             || self.gpu_avg >= KEEP_GPU
             || self.private >= KEEP_PRIVATE
+            || self.gpu_memory >= KEEP_GPU_MEMORY
     }
+}
+
+/// A new-format line's `fields` leading fields, the GPU memory after them
+/// (KB in the file, bytes here), and the name that ends it.
+fn split_gpu_memory(rest: &str, fields: usize) -> Option<(&str, u64, &str)> {
+    let f: Vec<&str> = rest.splitn(fields + 2, ' ').collect();
+    if f.len() < fields + 2 {
+        return None;
+    }
+    let head_len = f[..fields].iter().map(|s| s.len() + 1).sum::<usize>() - 1;
+    let gpu_memory = f[fields].parse::<u64>().ok()? * 1024;
+    Some((&rest[..head_len], gpu_memory, f[fields + 1]))
 }
 
 /// One program's minute as it builds up from the buckets.
@@ -153,6 +189,7 @@ struct ProgramAcc {
     net: u64,
     gpu_sum: f64,
     count: u32,
+    gpu_memory: u64,
 }
 
 /// The programs' minute, from the buckets that make it.
@@ -174,6 +211,7 @@ impl Minute {
             net: u64,
             gpu: f32,
             count: u32,
+            gpu_memory: u64,
         }
         let mut bucket: HashMap<&Arc<str>, Together> = HashMap::new();
         for p in processes {
@@ -185,6 +223,7 @@ impl Minute {
             e.net += p.net;
             e.gpu += p.gpu_avg;
             e.count += 1;
+            e.gpu_memory += p.gpu_memory;
         }
         let secs = secs as f64;
         for (name, t) in bucket {
@@ -198,6 +237,7 @@ impl Minute {
             a.net += t.net;
             a.gpu_sum += t.gpu as f64 * secs;
             a.count = a.count.max(t.count);
+            a.gpu_memory = a.gpu_memory.max(t.gpu_memory);
         }
     }
 
@@ -221,6 +261,7 @@ impl Minute {
                 net: a.net,
                 gpu_avg: (a.gpu_sum / a.secs) as f32,
                 count: a.count,
+                gpu_memory: a.gpu_memory,
             })
             .filter(|r| r.active() || (checkpoint && r.private >= CHECKPOINT_PRIVATE))
             .collect();
@@ -245,6 +286,8 @@ pub struct ProcRecord {
     pub net: u64,
     /// Average GPU use, percent.
     pub gpu_avg: f32,
+    /// The most GPU memory it held.
+    pub gpu_memory: u64,
 }
 
 /// Processes of one name that started (or exited) in a bucket.
@@ -277,6 +320,10 @@ pub struct Bucket {
     pub net_tx: u64,
     /// The busiest GPU's highest use, percent.
     pub gpu_max: f32,
+    /// The most of a GPU's own memory in use, and the most programs had to
+    /// keep out of it (it was full).
+    pub gpu_memory: u64,
+    pub gpu_spilled: u64,
     pub processes: Vec<ProcRecord>,
     pub started: Vec<Event>,
     pub exited: Vec<Event>,
@@ -289,7 +336,7 @@ impl Bucket {
         let kb = |b: u64| b / 1024;
         let _ = writeln!(
             out,
-            "B {} {:.1} {:.2} {:.2} {} {} {} {} {} {:.1} {} {} {:.1}",
+            "B {} {:.1} {:.2} {:.2} {} {} {} {} {} {:.1} {} {} {:.1} {} {}",
             self.start,
             self.secs,
             self.cpu_avg,
@@ -303,11 +350,13 @@ impl Bucket {
             kb(self.net_rx),
             kb(self.net_tx),
             self.gpu_max,
+            kb(self.gpu_memory),
+            kb(self.gpu_spilled),
         );
         for p in &self.processes {
             let _ = writeln!(
                 out,
-                "P {} {:.2} {:.2} {} {} {} {} {:.1} {}",
+                "p {} {:.2} {:.2} {} {} {} {} {:.1} {} {}",
                 p.pid,
                 p.cpu_avg,
                 p.cpu_max,
@@ -316,6 +365,7 @@ impl Bucket {
                 kb(p.disk),
                 kb(p.net),
                 p.gpu_avg,
+                kb(p.gpu_memory),
                 p.name,
             );
         }
@@ -341,8 +391,17 @@ pub fn parse(text: &str) -> Vec<Bucket> {
                 buckets.extend(current.take());
                 current = parse_header(rest);
             }
-            "P" => {
-                if let (Some(b), Some(p)) = (current.as_mut(), parse_process(rest)) {
+            "P" | "p" => {
+                let p = if tag == "p" {
+                    split_gpu_memory(rest, 8).and_then(|(head, gpu_memory, name)| {
+                        let mut p = parse_process(&format!("{head} {name}"))?;
+                        p.gpu_memory = gpu_memory;
+                        Some(p)
+                    })
+                } else {
+                    parse_process(rest)
+                };
+                if let (Some(b), Some(p)) = (current.as_mut(), p) {
                     b.processes.push(p);
                 }
             }
@@ -392,6 +451,9 @@ fn parse_header(rest: &str) -> Option<Bucket> {
         net_rx: kb(f[10])?,
         net_tx: kb(f[11])?,
         gpu_max: f[12].parse().ok()?,
+        // Not in the first format.
+        gpu_memory: f.get(13).and_then(|s| kb(s)).unwrap_or(0),
+        gpu_spilled: f.get(14).and_then(|s| kb(s)).unwrap_or(0),
         ..Default::default()
     })
 }
@@ -412,6 +474,7 @@ fn parse_process(rest: &str) -> Option<ProcRecord> {
         net: kb(f[6])?,
         gpu_avg: f[7].parse().ok()?,
         name: Arc::from(f[8]),
+        gpu_memory: 0,
     })
 }
 
@@ -531,6 +594,7 @@ struct ProcAcc {
     disk: f64,
     net: f64,
     gpu_sum: f64,
+    gpu_memory: u64,
 }
 
 #[derive(Default)]
@@ -548,6 +612,8 @@ struct Accumulator {
     net_rx: f64,
     net_tx: f64,
     gpu_max: f32,
+    gpu_memory: u64,
+    gpu_spilled: u64,
     procs: HashMap<ProcKey, ProcAcc>,
     started: Vec<(u32, Arc<str>)>,
     exited: Vec<(u32, Arc<str>)>,
@@ -600,6 +666,9 @@ impl Accumulator {
         self.net_tx += s.net.tx_rate * dt;
         let gpu = s.gpus.iter().map(|g| g.usage).fold(0.0, f32::max);
         self.gpu_max = self.gpu_max.max(gpu);
+        let used = s.gpus.iter().map(|g| g.dedicated_used).max().unwrap_or(0);
+        self.gpu_memory = self.gpu_memory.max(used);
+        self.gpu_spilled = self.gpu_spilled.max(s.gpus.iter().map(|g| g.spilled).sum());
 
         for p in &snap.processes {
             // The idle process is the absence of work.
@@ -630,6 +699,7 @@ impl Accumulator {
             a.disk += (p.disk_read_rate + p.disk_write_rate) * dt;
             a.net += (p.net_rx_rate + p.net_tx_rate) * dt;
             a.gpu_sum += p.gpu as f64 * dt;
+            a.gpu_memory = a.gpu_memory.max(p.gpu_dedicated);
         }
     }
 
@@ -650,6 +720,7 @@ impl Accumulator {
                 disk: a.disk as u64,
                 net: a.net as u64,
                 gpu_avg: (a.gpu_sum / secs) as f32,
+                gpu_memory: a.gpu_memory,
             })
             .collect();
         // The leaders of each category; small ones are noise, not leaders.
@@ -671,6 +742,7 @@ impl Accumulator {
         lead(&|p| p.disk as f64, TOP, MB);
         lead(&|p| p.net as f64, TOP, MB / 4.0);
         lead(&|p| p.gpu_avg as f64, TOP, 1.0);
+        lead(&|p| p.gpu_memory as f64, TOP, 64.0 * MB);
         let all = procs.clone();
         let mut i = 0;
         procs.retain(|_| {
@@ -692,6 +764,8 @@ impl Accumulator {
             net_rx: self.net_rx as u64,
             net_tx: self.net_tx as u64,
             gpu_max: self.gpu_max,
+            gpu_memory: self.gpu_memory,
+            gpu_spilled: self.gpu_spilled,
             processes: procs,
             started: group(self.started),
             exited: group(self.exited),
@@ -786,8 +860,7 @@ pub fn load(dir: &Path, date: &str) -> Result<Vec<Bucket>, String> {
 pub fn program_minutes(text: &str, name: &str) -> Vec<ProgramRecord> {
     let mut out: Vec<ProgramRecord> = text
         .lines()
-        .filter_map(|l| l.strip_prefix("M "))
-        .filter_map(ProgramRecord::parse)
+        .filter_map(ProgramRecord::from_line)
         .filter(|r| r.name.eq_ignore_ascii_case(name))
         .collect();
     out.sort_by_key(|r| r.start);
@@ -825,11 +898,7 @@ pub struct ProgramDay {
 /// Every program's day from one day's file, the busiest first.
 pub fn day_programs(text: &str) -> Vec<ProgramDay> {
     let mut by: HashMap<String, ProgramDay> = HashMap::new();
-    for r in text
-        .lines()
-        .filter_map(|l| l.strip_prefix("M "))
-        .filter_map(ProgramRecord::parse)
-    {
+    for r in text.lines().filter_map(ProgramRecord::from_line) {
         let d = by
             .entry(r.name.to_lowercase())
             .or_insert_with(|| ProgramDay {
@@ -919,6 +988,8 @@ mod tests {
             net_rx: 300 << 10,
             net_tx: 20 << 10,
             gpu_max: 33.0,
+            gpu_memory: 9 << 30,
+            gpu_spilled: 700 << 20,
             processes: vec![ProcRecord {
                 pid: 1234,
                 name: Arc::from("Some Game.exe"),
@@ -929,6 +1000,7 @@ mod tests {
                 disk: 3 << 20,
                 net: 100 << 10,
                 gpu_avg: 25.0,
+                gpu_memory: 6 << 30,
             }],
             started: vec![Event {
                 pid: 77,
@@ -955,6 +1027,39 @@ mod tests {
         sample().write(&mut text);
         sample().write(&mut text);
         assert_eq!(parse(&text), vec![sample(), sample()]);
+    }
+
+    #[test]
+    fn the_first_format_still_reads() {
+        let text = "# anabolic history 1\n\
+            B 1760530000 10.0 12.50 40.25 8388608 33554432 12582912 5120 1024 99.5 300 20 33.0\n\
+            P 1234 9.50 30.00 2097152 4096 3072 100 25.0 Some Game.exe\n\
+            M 1760530200 60 3.00 3.00 409600 12288 0 0 0.0 2 chrome helper.exe\n";
+        let buckets = parse(text);
+        assert_eq!(buckets.len(), 1);
+        assert_eq!((buckets[0].gpu_memory, buckets[0].gpu_spilled), (0, 0));
+        assert_eq!(&*buckets[0].processes[0].name, "Some Game.exe");
+        assert_eq!(buckets[0].processes[0].private, 2 << 30);
+        let minutes = program_minutes(text, "chrome helper.exe");
+        assert_eq!(minutes.len(), 1);
+        assert_eq!((minutes[0].count, minutes[0].gpu_memory), (2, 0));
+    }
+
+    #[test]
+    fn a_programs_gpu_memory_reads_back() {
+        let r = ProgramRecord {
+            start: 1_760_530_200,
+            secs: 60.0,
+            name: Arc::from("Black Desert.exe"),
+            count: 1,
+            gpu_memory: 7 << 30,
+            ..Default::default()
+        };
+        assert!(r.active());
+        let mut text = String::new();
+        r.write(&mut text);
+        let back = ProgramRecord::from_line(text.trim_end()).unwrap();
+        assert_eq!(back, r);
     }
 
     #[test]

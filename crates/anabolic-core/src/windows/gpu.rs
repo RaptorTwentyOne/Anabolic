@@ -19,9 +19,10 @@ use arc_swap::ArcSwap;
 use windows::Wdk::Graphics::Direct3D::{
     D3DKMT_ADAPTER_PERFDATA, D3DKMT_ADAPTER_PERFDATACAPS, D3DKMT_ADAPTERADDRESS,
     D3DKMT_ADAPTERINFO, D3DKMT_ADAPTERTYPE, D3DKMT_CLOSEADAPTER, D3DKMT_ENUMADAPTERS2,
-    D3DKMT_NODEMETADATA, D3DKMT_QUERYADAPTERINFO, D3DKMT_QUERYSTATISTICS,
-    D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE,
+    D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, D3DKMT_NODEMETADATA, D3DKMT_QUERYADAPTERINFO,
+    D3DKMT_QUERYSTATISTICS, D3DKMT_QUERYSTATISTICS_ADAPTER, D3DKMT_QUERYSTATISTICS_NODE,
     D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER, D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
+    D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT, D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP,
     D3DKMT_QUERYSTATISTICS_SEGMENT, D3DKMT_QUERYSTATISTICS_TYPE, D3DKMT_WDDM_2_7_CAPS,
     D3DKMTCloseAdapter, D3DKMTEnumAdapters2, D3DKMTQueryAdapterInfo, D3DKMTQueryStatistics,
     KMTQAITYPE_ADAPTERADDRESS, KMTQAITYPE_ADAPTERPERFDATA, KMTQAITYPE_ADAPTERPERFDATA_CAPS,
@@ -75,6 +76,11 @@ fn adapter_info<T: Default>(handle: u32, kind: KMTQUERYADAPTERINFOTYPE) -> Optio
         .then_some(data)
 }
 
+/// Hz as MHz.
+fn mhz(hz: u64) -> u32 {
+    (hz / 1_000_000).min(u32::MAX as u64) as u32
+}
+
 /// Tenths of a degree, as the driver reports them; 0 is no sensor.
 fn deci_celsius(value: u32) -> Option<f32> {
     (value > 0 && value < 2000).then(|| value as f32 / 10.0)
@@ -116,8 +122,56 @@ struct Adapter {
     pci: PciIdentity,
     /// Its NVML device (a handle as an address), once found.
     nvml: Option<usize>,
-    readings: Vec<Sensor>,
+    /// Per memory segment: in system memory (an aperture), not its own.
+    apertures: Vec<bool>,
+    integrated: bool,
+    readings: Readings,
     read_at: Option<Instant>,
+}
+
+/// What the driver (and NVML) say of an adapter, read every
+/// `SENSORS_EVERY`.
+#[derive(Clone, Default)]
+struct Readings {
+    sensors: Vec<Sensor>,
+    /// MHz, now and the most.
+    memory_clock: (u32, u32),
+    power_pct: Option<f32>,
+    power_limit_w: Option<f32>,
+    pstate: Option<u8>,
+    held_back: Option<HeldBack>,
+    memory_load: Option<f32>,
+    /// Bytes per second, received and sent.
+    pcie: Option<(f64, f64)>,
+    resets: u32,
+}
+
+/// D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION's SegmentProperties: the
+/// segment is memory the firmware set aside (an integrated GPU's).
+const RESERVED_BY_FIRMWARE: u64 = 1 << 1;
+
+/// Each memory segment of an adapter: whether it is an aperture (system
+/// memory the GPU maps), and whether its own memory is RAM the firmware
+/// set aside, which makes it the processor's integrated GPU.
+fn segments_of(luid: LUID, count: u32) -> (Vec<bool>, bool) {
+    let mut apertures = Vec::with_capacity(count as usize);
+    let (mut own, mut reserved) = (false, false);
+    for id in 0..count {
+        let Some(q) = query(D3DKMT_QUERYSTATISTICS_SEGMENT, luid, HANDLE::default(), id) else {
+            apertures.push(false);
+            continue;
+        };
+        let info = unsafe { q.QueryResult.SegmentInformation };
+        let aperture = info.Aperture != 0;
+        apertures.push(aperture);
+        if !aperture {
+            own = true;
+            reserved |= info.SegmentProperties._bitfield & RESERVED_BY_FIRMWARE != 0;
+        }
+    }
+    // An integrated GPU with no segment of its own has nothing but system
+    // memory.
+    (apertures, reserved || !own)
 }
 
 /// Engine names on this adapter, deduplicated ("Copy", "Copy 2").
@@ -239,6 +293,7 @@ impl GpuSampler {
                             info.hAdapter,
                             KMTQAITYPE_ADAPTERADDRESS,
                         );
+                        let (apertures, integrated) = segments_of(luid, stats.NbSegments);
                         adapters.push(Adapter {
                             luid,
                             handle: info.hAdapter,
@@ -254,7 +309,9 @@ impl GpuSampler {
                                 bus: address.map(|a| a.BusNumber).filter(|&b| b < 256),
                             },
                             nvml: None,
-                            readings: Vec::new(),
+                            apertures,
+                            integrated,
+                            readings: Readings::default(),
                             read_at: None,
                             name: Arc::from(name.as_str()),
                             nodes: node_names(info.hAdapter, stats.NodeCount)
@@ -286,11 +343,16 @@ impl GpuSampler {
         self.adapters.iter().map(|a| a.nodes.len()).collect()
     }
 
-    /// (adapter LUID, engine count), for the per-process sampler.
-    fn targets(&self) -> Vec<(LUID, u32)> {
+    /// What the per-process sampler asks of each adapter.
+    fn targets(&self) -> Vec<Target> {
         self.adapters
             .iter()
-            .map(|a| (a.luid, a.nodes.len() as u32))
+            .map(|a| Target {
+                luid: a.luid,
+                nodes: a.nodes.len() as u32,
+                apertures: a.apertures.clone(),
+                integrated: a.integrated,
+            })
             .collect()
     }
 
@@ -311,14 +373,25 @@ impl GpuSampler {
                 };
                 let mut worked = false;
                 for (id, node) in a.nodes.iter_mut().enumerate() {
-                    let running = query(
+                    let info = query(
                         D3DKMT_QUERYSTATISTICS_NODE,
                         a.luid,
                         HANDLE::default(),
                         id as u32,
                     )
-                    .map(|q| unsafe { q.QueryResult.NodeInformation.GlobalInformation.RunningTime })
-                    .unwrap_or(node.prev);
+                    .map(|q| unsafe { q.QueryResult.NodeInformation });
+                    // The engine's clock comes with it, where the driver
+                    // tells (NVIDIA's on the 3D engine, AMD's on each).
+                    if let Some(perf) = info.map(|i| i.NodePerfData) {
+                        let (now, most) = (mhz(perf.Frequency), mhz(perf.MaxFrequency));
+                        if now > out.clock_mhz {
+                            out.clock_mhz = now;
+                            out.clock_max_mhz = most;
+                        }
+                    }
+                    let running = info
+                        .map(|i| i.GlobalInformation.RunningTime)
+                        .unwrap_or(node.prev);
                     let usage = match elapsed {
                         Some(e) if e > 0.0 => ((running - node.prev).max(0) as f64 * 100.0 / e)
                             .clamp(0.0, 100.0) as f32,
@@ -352,18 +425,28 @@ impl GpuSampler {
                 // only while it works, so a reading never wakes it, and
                 // asleep it reports none.
                 if a.hybrid && !worked {
-                    a.readings.clear();
+                    a.readings = Readings::default();
                     a.read_at = None;
                 } else if a.read_at.is_none_or(|t| now - t >= SENSORS_EVERY) {
-                    a.readings = sensors(a);
+                    a.readings = readings(a);
                     a.read_at = Some(now);
                 }
-                out.temperature = a
-                    .readings
+                let r = &a.readings;
+                out.temperature = r
+                    .sensors
                     .iter()
                     .find(|s| s.kind == SensorKind::Temperature)
                     .map(|s| s.value);
-                out.sensors = a.readings.clone();
+                out.sensors = r.sensors.clone();
+                (out.memory_clock_mhz, out.memory_clock_max_mhz) = r.memory_clock;
+                out.power_pct = r.power_pct;
+                out.power_limit_w = r.power_limit_w;
+                out.pstate = r.pstate;
+                out.held_back = r.held_back;
+                out.memory_load = r.memory_load;
+                (out.pcie_rx_rate, out.pcie_tx_rate) = (r.pcie.map(|p| p.0), r.pcie.map(|p| p.1));
+                out.resets = r.resets;
+                out.integrated = a.integrated;
                 out
             })
             .collect()
@@ -423,13 +506,23 @@ fn close_adapter(handle: u32) {
     }
 }
 
-/// The temperature and fan speed the driver reports (Task Manager's "GPU
-/// temperature"), where it reports them; for an NVIDIA GPU also its power
-/// draw, and where it slows down and shuts off, as NVML has them.
-fn sensors(a: &mut Adapter) -> Vec<Sensor> {
+/// What the driver reports besides the engines' work: the temperature and
+/// fan speed (Task Manager's "GPU temperature"), the memory clock and the
+/// power drawn against the limit, and how often it was reset; for an
+/// NVIDIA GPU, NVML adds its power draw and limit, where it slows down and
+/// shuts off, its performance state, what holds its clock back, how busy
+/// its memory is and its PCIe traffic.
+fn readings(a: &mut Adapter) -> Readings {
+    let mut out = Readings {
+        resets: query(D3DKMT_QUERYSTATISTICS_ADAPTER, a.luid, HANDLE::default(), 0)
+            .map_or(0, |q| unsafe {
+                q.QueryResult.AdapterInformation.TdrDetectedCount
+            }),
+        ..Default::default()
+    };
     let Some(perf) = adapter_info::<D3DKMT_ADAPTER_PERFDATA>(a.handle, KMTQAITYPE_ADAPTERPERFDATA)
     else {
-        return Vec::new();
+        return out;
     };
     let nvml = if a.nvidia { nvml() } else { None };
     if let Some(nvml) = nvml
@@ -446,7 +539,6 @@ fn sensors(a: &mut Adapter) -> Vec<Sensor> {
         high,
         critical,
     };
-    let mut out = Vec::new();
     if let Some(t) = deci_celsius(perf.Temperature) {
         let (high, critical) = match device {
             Some((nvml, d)) => (
@@ -455,7 +547,7 @@ fn sensors(a: &mut Adapter) -> Vec<Sensor> {
             ),
             None => (a.warning, a.max),
         };
-        out.push(sensor(
+        out.sensors.push(sensor(
             "Temperature",
             SensorKind::Temperature,
             t,
@@ -464,7 +556,7 @@ fn sensors(a: &mut Adapter) -> Vec<Sensor> {
         ));
     }
     if a.fan || perf.FanRPM > 0 {
-        out.push(sensor(
+        out.sensors.push(sensor(
             "Fan",
             SensorKind::Fan,
             perf.FanRPM as f32,
@@ -472,10 +564,24 @@ fn sensors(a: &mut Adapter) -> Vec<Sensor> {
             None,
         ));
     }
-    if let Some((nvml, d)) = device
-        && let Some(watts) = nvml.power(d)
-    {
-        out.push(sensor("Power", SensorKind::Power, watts, None, None));
+    let memory = mhz(perf.MemoryFrequency);
+    if memory > 0 {
+        out.memory_clock = (memory, mhz(perf.MaxMemoryFrequency));
+    }
+    // Tenths of a percent of its power limit.
+    if perf.Power > 0 && perf.Power < 2000 {
+        out.power_pct = Some(perf.Power as f32 / 10.0);
+    }
+    if let Some((nvml, d)) = device {
+        if let Some(watts) = nvml.power(d) {
+            out.sensors
+                .push(sensor("Power", SensorKind::Power, watts, None, None));
+        }
+        out.power_limit_w = nvml.power_limit(d);
+        out.pstate = nvml.pstate(d);
+        out.held_back = nvml.held_back(d);
+        out.memory_load = nvml.memory_load(d);
+        out.pcie = pcie_rates(nvml, d);
     }
     out
 }
@@ -514,6 +620,12 @@ type ByIndexFn = unsafe extern "C" fn(u32, *mut *mut c_void) -> u32;
 type PciFn = unsafe extern "C" fn(*mut c_void, *mut NvmlPciInfo) -> u32;
 type PowerFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> u32;
 type ThresholdFn = unsafe extern "C" fn(*mut c_void, u32, *mut u32) -> u32;
+type ReasonsFn = unsafe extern "C" fn(*mut c_void, *mut u64) -> u32;
+/// nvmlUtilization_t: the GPU's and its memory's busy share, percent.
+type UtilizationFn = unsafe extern "C" fn(*mut c_void, *mut [u32; 2]) -> u32;
+
+const NVML_PCIE_UTIL_TX_BYTES: u32 = 0;
+const NVML_PCIE_UTIL_RX_BYTES: u32 = 1;
 
 struct Nvml {
     count: CountFn,
@@ -521,6 +633,12 @@ struct Nvml {
     pci: PciFn,
     power: Option<PowerFn>,
     threshold: Option<ThresholdFn>,
+    power_limit: Option<PowerFn>,
+    pstate: Option<PowerFn>,
+    reasons: Option<ReasonsFn>,
+    utilization: Option<UtilizationFn>,
+    /// KB/s over 20 ms, which it waits out: asked on a thread of its own.
+    pcie: Option<ThresholdFn>,
 }
 
 impl Nvml {
@@ -550,11 +668,101 @@ impl Nvml {
             .then_some(milliwatts as f32 / 1000.0)
     }
 
+    /// The power limit it holds to, in watts.
+    fn power_limit(&self, device: usize) -> Option<f32> {
+        let mut milliwatts = 0;
+        (unsafe { self.power_limit?(device as *mut c_void, &mut milliwatts) } == 0
+            && milliwatts > 0)
+            .then_some(milliwatts as f32 / 1000.0)
+    }
+
+    /// P0 (fastest) to P15; NVML says 32 when it does not know.
+    fn pstate(&self, device: usize) -> Option<u8> {
+        let mut state = 0;
+        (unsafe { self.pstate?(device as *mut c_void, &mut state) } == 0 && state <= 15)
+            .then_some(state as u8)
+    }
+
+    fn held_back(&self, device: usize) -> Option<HeldBack> {
+        let mut reasons = 0;
+        (unsafe { self.reasons?(device as *mut c_void, &mut reasons) } == 0)
+            .then_some(HeldBack(reasons))
+    }
+
+    /// The share of the time its memory was read or written, percent.
+    fn memory_load(&self, device: usize) -> Option<f32> {
+        let mut busy = [0u32; 2];
+        (unsafe { self.utilization?(device as *mut c_void, &mut busy) } == 0)
+            .then_some(busy[1].min(100) as f32)
+    }
+
+    /// Bytes per second over PCIe in one direction; takes 20 ms.
+    fn pcie(&self, device: usize, counter: u32) -> Option<f64> {
+        let mut kb = 0;
+        (unsafe { self.pcie?(device as *mut c_void, counter, &mut kb) } == 0)
+            .then_some(kb as f64 * 1024.0)
+    }
+
     fn threshold(&self, device: usize, which: u32) -> Option<f32> {
         let mut celsius = 0;
         (unsafe { self.threshold?(device as *mut c_void, which, &mut celsius) } == 0 && celsius > 0)
             .then_some(celsius as f32)
     }
+}
+
+/// The NVML devices whose PCIe traffic was asked for, when last, and what
+/// was measured. NVML measures each direction for 20 ms and waits it out,
+/// so a thread of its own does, and only for devices asked about lately:
+/// a laptop's GPU that went to sleep is not asked (that would wake it).
+#[derive(Default)]
+struct Pcie {
+    wanted: std::sync::Mutex<HashMap<usize, Instant>>,
+    rates: std::sync::Mutex<HashMap<usize, (f64, f64)>>,
+}
+
+/// The latest PCIe traffic of an NVML device, (received, sent) in bytes
+/// per second; None until first measured.
+fn pcie_rates(nvml: &'static Nvml, device: usize) -> Option<(f64, f64)> {
+    nvml.pcie?;
+    static PCIE: OnceLock<Arc<Pcie>> = OnceLock::new();
+    let pcie = PCIE.get_or_init(|| {
+        let pcie = Arc::new(Pcie::default());
+        let mine = pcie.clone();
+        let _ = thread::Builder::new()
+            .name("anabolic-pcie".into())
+            .spawn(move || {
+                crate::hardening::set_current_thread_priority(
+                    crate::hardening::ThreadPriority::BelowNormal,
+                );
+                loop {
+                    thread::sleep(SENSORS_EVERY);
+                    let now = Instant::now();
+                    let devices: Vec<usize> = {
+                        let Ok(mut wanted) = mine.wanted.lock() else {
+                            return;
+                        };
+                        wanted.retain(|_, at| now - *at < SENSORS_EVERY * 3);
+                        wanted.keys().copied().collect()
+                    };
+                    let measured: HashMap<usize, (f64, f64)> = devices
+                        .into_iter()
+                        .filter_map(|d| {
+                            let rx = nvml.pcie(d, NVML_PCIE_UTIL_RX_BYTES)?;
+                            let tx = nvml.pcie(d, NVML_PCIE_UTIL_TX_BYTES)?;
+                            Some((d, (rx, tx)))
+                        })
+                        .collect();
+                    if let Ok(mut rates) = mine.rates.lock() {
+                        *rates = measured;
+                    }
+                }
+            });
+        pcie
+    });
+    if let Ok(mut wanted) = pcie.wanted.lock() {
+        wanted.insert(device, Instant::now());
+    }
+    pcie.rates.lock().ok()?.get(&device).copied()
 }
 
 /// NVML once started; None while it starts, or where there is none.
@@ -602,8 +810,105 @@ unsafe fn load_nvml() -> Option<Nvml> {
             threshold: symbol(s!("nvmlDeviceGetTemperatureThreshold")).map(|f| {
                 std::mem::transmute::<unsafe extern "system" fn() -> isize, ThresholdFn>(f)
             }),
+            power_limit: symbol(s!("nvmlDeviceGetEnforcedPowerLimit"))
+                .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, PowerFn>(f)),
+            pstate: symbol(s!("nvmlDeviceGetPerformanceState"))
+                .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, PowerFn>(f)),
+            // Renamed in later drivers; the old name stays.
+            reasons: symbol(s!("nvmlDeviceGetCurrentClocksEventReasons"))
+                .or_else(|| symbol(s!("nvmlDeviceGetCurrentClocksThrottleReasons")))
+                .map(|f| std::mem::transmute::<unsafe extern "system" fn() -> isize, ReasonsFn>(f)),
+            utilization: symbol(s!("nvmlDeviceGetUtilizationRates")).map(|f| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, UtilizationFn>(f)
+            }),
+            pcie: symbol(s!("nvmlDeviceGetPcieThroughput")).map(|f| {
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, ThresholdFn>(f)
+            }),
         })
     }
+}
+
+/// An adapter as the per-process sampler sees it.
+#[derive(Clone)]
+struct Target {
+    luid: LUID,
+    nodes: u32,
+    /// Per memory segment: system memory the GPU maps.
+    apertures: Vec<bool>,
+    integrated: bool,
+}
+
+/// One process' use of each adapter: its engines' work since `prev` (the
+/// running time per adapter and engine at the last look, -1 when there was
+/// none, which this updates) over `elapsed` (100 ns units), and its memory.
+fn process_use(handle: HANDLE, targets: &[Target], prev: &mut [Vec<i64>], elapsed: f64) -> ProcGpu {
+    let mut out = ProcGpu::default();
+    for (gpu, t) in targets.iter().enumerate() {
+        // Most processes never open a GPU, and asking each of their engines
+        // was ~25,000 refused calls a second here. One question per adapter
+        // says whether to ask the engines.
+        if query(D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER, t.luid, handle, 0).is_none() {
+            prev[gpu].fill(-1);
+            continue;
+        }
+        let mut a = ProcAdapter {
+            gpu,
+            ..Default::default()
+        };
+        let mut engines = vec![0f32; t.nodes as usize];
+        for node in 0..t.nodes {
+            let Some(q) = query(D3DKMT_QUERYSTATISTICS_PROCESS_NODE, t.luid, handle, node) else {
+                continue;
+            };
+            let running = unsafe { q.QueryResult.ProcessNodeInformation.RunningTime };
+            let before = std::mem::replace(&mut prev[gpu][node as usize], running);
+            if before >= 0 && elapsed > 0.0 {
+                let usage =
+                    ((running - before).max(0) as f64 * 100.0 / elapsed).clamp(0.0, 100.0) as f32;
+                engines[node as usize] = usage;
+                a.usage = a.usage.max(usage);
+            }
+        }
+        if a.usage > 0.0 {
+            a.engines = engines;
+        }
+        // Its memory as Task Manager counts it: what it committed in the
+        // adapter's own segments, and in those mapping system memory.
+        for (id, &aperture) in t.apertures.iter().enumerate() {
+            if let Some(q) = query(
+                D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT,
+                t.luid,
+                handle,
+                id as u32,
+            ) {
+                let bytes = unsafe { q.QueryResult.ProcessSegmentInformation.BytesCommitted };
+                if aperture {
+                    a.shared += bytes;
+                } else {
+                    a.dedicated += bytes;
+                }
+            }
+        }
+        // Its share of the adapter's own memory, and what it had to keep
+        // in system memory beyond it (demoted, by priority). An integrated
+        // GPU's memory is all system memory: nothing to spill.
+        if !t.integrated
+            && let Some(q) = query(
+                D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP,
+                t.luid,
+                handle,
+                D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL.0 as u32,
+            )
+        {
+            let group = unsafe { q.QueryResult.ProcessSegmentGroupInformation };
+            a.budget = group.Budget;
+            a.spilled = group.Demoted.iter().sum();
+        }
+        if a.usage > 0.0 || a.dedicated > 0 || a.shared > 0 {
+            out.add(a);
+        }
+    }
+    out
 }
 
 struct Tracked {
@@ -611,6 +916,42 @@ struct Tracked {
     handle: OwnedHandle,
     /// Running time per adapter and engine at the last sample.
     prev: Vec<Vec<i64>>,
+}
+
+/// A handle kept to a process that is ending would itself keep it from
+/// going away.
+fn running(h: &OwnedHandle) -> bool {
+    crate::ending::flags(h.raw())
+        .is_some_and(|f| !f.deleting && crate::ending::still_active(f.exit_status))
+}
+
+/// Opens a process for its GPU statistics (they refuse limited-query
+/// handles), with its identity.
+fn open_for_stats(pid: u32, targets: &[Target]) -> Option<Tracked> {
+    let h = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) }.ok()?;
+    let handle = OwnedHandle(h);
+    if !running(&handle) {
+        return None;
+    }
+    let (mut created, mut exited, mut kernel, mut user) = Default::default();
+    unsafe {
+        GetProcessTimes(
+            handle.raw(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()?;
+    Some(Tracked {
+        key: ProcKey {
+            pid,
+            create_time: filetime_to_i64(created),
+        },
+        handle,
+        prev: targets.iter().map(|t| vec![-1; t.nodes as usize]).collect(),
+    })
 }
 
 /// Starts the per-process GPU sampler. It holds a query handle to every
@@ -651,95 +992,98 @@ pub(crate) fn spawn_process_sampler(
                     .map(|p| p.key.pid)
                     .collect();
                 let alive: std::collections::HashSet<u32> = live.iter().copied().collect();
-                // A handle kept to a process that is ending would itself keep
-                // it from going away.
-                let running = |h: &OwnedHandle| {
-                    crate::ending::flags(h.raw())
-                        .is_some_and(|f| !f.deleting && crate::ending::still_active(f.exit_status))
-                };
                 tracked.retain(|pid, t| alive.contains(pid) && running(&t.handle));
                 for pid in live {
-                    if tracked.contains_key(&pid) {
-                        continue;
-                    }
-                    // The per-process statistics refuse limited-query handles.
-                    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION, false, pid) })
-                    else {
-                        continue;
-                    };
-                    let handle = OwnedHandle(h);
-                    if !running(&handle) {
-                        continue;
-                    }
-                    let (mut created, mut exited, mut kernel, mut user) = Default::default();
-                    if unsafe {
-                        GetProcessTimes(
-                            handle.raw(),
-                            &mut created,
-                            &mut exited,
-                            &mut kernel,
-                            &mut user,
-                        )
-                    }
-                    .is_err()
+                    if !tracked.contains_key(&pid)
+                        && let Some(t) = open_for_stats(pid, &targets)
                     {
-                        continue;
+                        tracked.insert(pid, t);
                     }
-                    let key = ProcKey {
-                        pid,
-                        create_time: filetime_to_i64(created),
-                    };
-                    let prev = targets.iter().map(|&(_, n)| vec![-1; n as usize]).collect();
-                    tracked.insert(pid, Tracked { key, handle, prev });
                 }
 
                 let mut map = GpuProcessMap::new();
                 for t in tracked.values_mut() {
-                    let mut busiest = 0f32;
-                    for (a, &(luid, nodes)) in targets.iter().enumerate() {
-                        // Most processes never open a GPU, and asking each of
-                        // their engines was ~25,000 refused calls a second
-                        // here. One question per adapter says whether to ask
-                        // the engines.
-                        if query(
-                            D3DKMT_QUERYSTATISTICS_PROCESS_ADAPTER,
-                            luid,
-                            t.handle.raw(),
-                            0,
-                        )
-                        .is_none()
-                        {
-                            t.prev[a].fill(-1);
-                            continue;
-                        }
-                        for node in 0..nodes {
-                            let Some(q) = query(
-                                D3DKMT_QUERYSTATISTICS_PROCESS_NODE,
-                                luid,
-                                t.handle.raw(),
-                                node,
-                            ) else {
-                                continue;
-                            };
-                            let running =
-                                unsafe { q.QueryResult.ProcessNodeInformation.RunningTime };
-                            let prev = std::mem::replace(&mut t.prev[a][node as usize], running);
-                            if prev >= 0 && elapsed > 0.0 {
-                                let usage = ((running - prev).max(0) as f64 * 100.0 / elapsed)
-                                    .clamp(0.0, 100.0)
-                                    as f32;
-                                busiest = busiest.max(usage);
-                            }
-                        }
-                    }
-                    if busiest > 0.0 {
-                        map.insert(t.key, busiest);
+                    let used = process_use(t.handle.raw(), &targets, &mut t.prev, elapsed);
+                    if !used.is_empty() {
+                        map.insert(t.key, used);
                     }
                 }
                 out.store(Arc::new(map));
             }
         })
         .expect("failed to spawn the GPU thread");
+}
+
+/// A GPU in brief, for the checkup.
+#[derive(Clone, Debug)]
+pub struct GpuBrief {
+    pub name: Arc<str>,
+    pub integrated: bool,
+}
+
+/// The GPUs here, in brief.
+pub fn adapters() -> Vec<GpuBrief> {
+    GpuSampler::new()
+        .adapters
+        .iter()
+        .map(|a| GpuBrief {
+            name: a.name.clone(),
+            integrated: a.integrated,
+        })
+        .collect()
+}
+
+/// An engine that draws (3D, graphics, render), not one that copies,
+/// decodes video or computes.
+fn draws(engine: &str) -> bool {
+    let e = engine.to_ascii_lowercase();
+    e.contains("3d") || e.contains("graphics") || e.contains("render")
+}
+
+/// How much these processes drew on each GPU over `watch`: pid -> (its
+/// place in the GPUs `adapters` lists, its busiest drawing engine there,
+/// percent), for those that drew on one. Each is opened for its statistics
+/// only, as the per-process sampler does.
+pub fn watch_processes(pids: &[u32], watch: Duration) -> HashMap<u32, Vec<(usize, f32)>> {
+    let sampler = GpuSampler::new();
+    let targets = sampler.targets();
+    let drawing: Vec<Vec<bool>> = sampler
+        .adapters
+        .iter()
+        .map(|a| a.nodes.iter().map(|n| draws(&n.name)).collect())
+        .collect();
+    let mut tracked: Vec<Tracked> = pids
+        .iter()
+        .filter_map(|&pid| open_for_stats(pid, &targets))
+        .collect();
+    for t in &mut tracked {
+        process_use(t.handle.raw(), &targets, &mut t.prev, 0.0);
+    }
+    let started = Instant::now();
+    thread::sleep(watch);
+    let elapsed = started.elapsed().as_nanos() as f64 / 100.0;
+    tracked
+        .iter_mut()
+        .filter_map(|t| {
+            let used = process_use(t.handle.raw(), &targets, &mut t.prev, elapsed);
+            let busy: Vec<(usize, f32)> = used
+                .adapters
+                .iter()
+                .map(|a| {
+                    let drew = a
+                        .engines
+                        .iter()
+                        .zip(&drawing[a.gpu])
+                        .filter(|(_, d)| **d)
+                        .map(|(u, _)| *u)
+                        .fold(0.0, f32::max);
+                    (a.gpu, drew)
+                })
+                .filter(|(_, drew)| *drew > 0.0)
+                .collect();
+            (!busy.is_empty()).then_some((t.key.pid, busy))
+        })
+        .collect()
 }
 
 #[cfg(test)]

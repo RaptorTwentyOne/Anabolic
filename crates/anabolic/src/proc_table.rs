@@ -327,6 +327,8 @@ struct Ctx<'a> {
     snap: &'a Snapshot,
     cores: f32,
     total_memory: f64,
+    /// The largest GPU memory here, bytes (at least 1 GB).
+    gpu_memory: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -418,6 +420,14 @@ fn show_rows(
         snap,
         cores: snap.system.cores.len().max(1) as f32,
         total_memory: snap.system.memory.total.max(1) as f64,
+        gpu_memory: snap
+            .system
+            .gpus
+            .iter()
+            .map(|g| g.dedicated_total)
+            .max()
+            .unwrap_or(0)
+            .max(1 << 30) as f64,
     };
     // Away from the left edge, the names keep off the number before them.
     let name_inset = if columns.order().first() == Some(&0) {
@@ -986,6 +996,10 @@ fn cell_heat(c: Col, p: &ProcessInfo, ctx: &Ctx<'_>) -> f32 {
         Col::Disk => rate_heat(p.disk_total_rate()),
         Col::Io => rate_heat(p.io_total_rate()),
         Col::Gpu => p.gpu / 100.0,
+        // Half a card's memory is a lot; memory kept out of it is worse.
+        Col::GpuMemory if p.gpu_spilled > 0 => 1.0,
+        Col::GpuMemory => (p.gpu_dedicated as f64 / (ctx.gpu_memory / 2.0)) as f32,
+        Col::GpuShared => (p.gpu_shared as f64 / (ctx.gpu_memory / 2.0)) as f32,
         Col::Net => rate_heat(p.net_total_rate()),
         Col::HandleTrend => p.handles_per_min / 1000.0,
         _ => 0.0,
@@ -1085,6 +1099,9 @@ fn cell_text(
         Col::Disk => String::new(),
         Col::Io => fmt::rate(p.io_total_rate()),
         Col::Gpu => fmt::cpu(p.gpu),
+        Col::GpuMemory if p.gpu_dedicated > 0 => fmt::bytes(p.gpu_dedicated),
+        Col::GpuShared if p.gpu_shared > 0 => fmt::bytes(p.gpu_shared),
+        Col::GpuMemory | Col::GpuShared => String::new(),
         Col::Net => fmt::rate(p.net_total_rate()),
         Col::Threads | Col::Handles | Col::HandleTrend if pseudo => String::new(),
         Col::Threads => fmt::count(p.threads as u64),

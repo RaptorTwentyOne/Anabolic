@@ -79,7 +79,7 @@ of them freeze, and when they do answer, they say *how much*, not *who* or
 | Page | |
 |---|---|
 | **Overview** | The machine at a glance: what is busy, what needs attention (memory running out, a failing disk, a hung program, a leak) and the button that deals with it. |
-| **Processes** | A tree, a list or grouped by app, with CPU, memory, disk, network and GPU. End, suspend, priority, cores, efficiency mode; threads with their stacks, modules with their signatures, handles in words. |
+| **Processes** | A tree, a list or grouped by app, with CPU, memory, disk, network, GPU and video memory. End, suspend, priority, cores, efficiency mode; threads with their stacks, modules with their signatures, handles in words. |
 | **Performance** | Who ran on each core; each disk with its files, health and a speed test; GPUs, temperatures, memory lists, monitors and devices; and a **Checkup** of what costs speed without saying so. |
 | **History** | Every 10 seconds, the totals and the processes that led, kept for 7 days: "what happened at 14:32". |
 | **Rules** | Per program, as Process Lasso does: priority, cores, efficiency mode, CPU, memory and upload limits, and alerts. |
@@ -121,7 +121,7 @@ this PC in a few lines.
 <summary><b>Processes</b></summary>
 
 A tree, a flat list or grouped by app, with CPU, memory, disk, network, GPU,
-handles, user, command line and status (efficiency mode, suspended, not
+GPU memory, handles, user, command line and status (efficiency mode, suspended, not
 responding, limited). Quick filters narrow it to what uses CPU, memory,
 disk, network or a GPU, what started in the last ten minutes, or the
 services. End, end tree, suspend, priority, cores, efficiency mode, and a
@@ -146,7 +146,12 @@ including parents that already exited.
   NVMe drive's health log or a SATA drive's SMART data (wear used, hours,
   unsafe shutdowns, what it wrote, and the errors that mean it is failing),
   with a verdict. The Overview warns of a failing one.
-- **Network adapters, GPUs, process I/O, temperatures and fans**, and every
+- **GPUs**: each engine; who holds the video memory, by program, and what
+  programs had to keep in system memory because it was full (a common
+  cause of stutter in games); the clocks, power against the limit and, for
+  NVIDIA's cards, what holds the clock back, the memory controller's load
+  and PCIe traffic; and how often the driver was reset.
+- **Network adapters, process I/O, temperatures and fans**, and every
   monitor on a map of the desktop.
 - **Devices** as Device Manager knows them, the ones with a problem first
   with the problem in words, and the driver each runs on; every USB device
@@ -158,7 +163,9 @@ including parents that already exited.
   fewer PCIe lanes than it has, Resizable BAR, background recording, a
   monitor below its refresh rate, a cable that holds a gigabit port to
   100 Mbps, the power plan, programs that keep drawing frames behind the
-  one in front, and more, each with where to change it.
+  one in front, a game drawing on the processor's own GPU while a graphics
+  card sits by, a monitor plugged into the motherboard, display driver
+  resets, and more, each with where to change it.
 
 Windows lets only drivers read the processor's own temperature sensors, so
 there Anabolic shows the processor's power from its energy meter, the
@@ -238,7 +245,8 @@ its report folders): by program, with how many times and the module most of
 its crashes were in, or each one with the exception in words, the module
 and where in it, how long the process had run, a .NET program's exception
 and stack, and the dump Windows kept. Also the programs that hung, the ones
-Windows thought were leaking memory, display drivers it reset and stop
+Windows thought were leaking memory, display drivers it reset, the errors
+NVIDIA's driver logs on its GPU (a burst of dozens as one) and stop
 errors.
 
 For those, the dump Windows kept is read for the driver to blame, as
@@ -368,7 +376,7 @@ differently, the pages say how:
 | Page | On Linux |
 |---|---|
 | **Processes** | The kernel's threads (kworkers, kswapd, the interrupt threads) are counted under one *Kernel* row, PID 2, as Windows counts its own under System; its details list them one by one. Handles are open files. A program's package stands where Windows shows its company, and its file is checked against the package's record. Dumps are core files that gdb reads. |
-| **Performance** | Who ran on each core, interrupt load and the processes behind each disk come from perf events. Intel and AMD GPUs through the kernel's DRM accounting; NVIDIA through NVML, asked only while the GPU is awake, so a laptop's sleeping one stays asleep. Every temperature, fan and power sensor the kernel's hardware monitors know, per core included; a sensor on a sleeping device is left out rather than woken. Partitions, with what LUKS and LVM hold, from udev. Drive health through smartmontools' `smartctl`, run as root. Monitors from EDID and the desktop's own layout (KDE, GNOME). |
+| **Performance** | Who ran on each core, interrupt load and the processes behind each disk come from perf events. Intel and AMD GPUs through the kernel's DRM accounting, each process' share and its memory included; NVIDIA through NVML, asked only while the GPU is awake, so a laptop's sleeping one stays asleep. Every temperature, fan and power sensor the kernel's hardware monitors know, per core included; a sensor on a sleeping device is left out rather than woken. Partitions, with what LUKS and LVM hold, from udev. Drive health through smartmontools' `smartctl`, run as root. Monitors from EDID and the desktop's own layout (KDE, GNOME). |
 | **Services** | systemd's: the system's and your user's. Start, stop, restart, and enabled, disabled or masked; there is no pausing. A new unit goes to /etc/systemd/system (or your own folder); a package's unit is changed through a drop-in, as `systemctl edit` does; only units made by hand are deleted. pkexec asks for the password. |
 | **Startup** | Autostart entries and systemd user units, turned off the way the desktop does it: a system-wide entry is hidden by a copy in your own folder. Nothing is deleted. **Boots**: this boot's timings and its slowest units from systemd, and when the earlier ones began. |
 | **Stutters** | Interrupt and softirq time per handler, in the manner of LatencyMon. Linux reports no frame times to anyone outside a game, so frame times and 1 % lows are Windows only. |

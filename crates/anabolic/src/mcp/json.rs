@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anabolic_core::Snapshot;
 use anabolic_core::actions::Priority;
-use anabolic_core::model::{CpuTimes, ProcState, ProcessInfo};
+use anabolic_core::model::{CpuTimes, ProcKey, ProcState, ProcessInfo};
 use serde_json::{Value, json};
 
 use crate::fmt;
@@ -97,6 +97,8 @@ pub fn process_row(p: &ProcessInfo, users: Option<&mut Users>) -> Value {
         "threads": p.threads,
         "handles": p.handles,
         "gpu_percent": pct(p.gpu),
+        "gpu_memory_bytes": p.gpu_dedicated,
+        "gpu_shared_bytes": p.gpu_shared,
         "disk_read_bps": p.disk_read_rate.round(),
         "disk_write_bps": p.disk_write_rate.round(),
         "net_receive_bps": p.net_rx_rate.round(),
@@ -106,6 +108,9 @@ pub fn process_row(p: &ProcessInfo, users: Option<&mut Users>) -> Value {
     });
     if p.not_responding {
         row["not_responding"] = json!(true);
+    }
+    if p.gpu_spilled > 0 {
+        row["gpu_spilled_bytes"] = json!(p.gpu_spilled);
     }
     if p.ending {
         row["ending_but_cannot_finish"] = json!(true);
@@ -176,7 +181,39 @@ pub fn process_counters(p: &ProcessInfo) -> Value {
             "sent_bytes_total": p.net_tx_total,
         },
         "gpu_percent": pct(p.gpu),
+        "gpu_memory": {
+            "dedicated_bytes": p.gpu_dedicated,
+            "dedicated": fmt::bytes(p.gpu_dedicated),
+            "shared_bytes": p.gpu_shared,
+            "spilled_bytes": p.gpu_spilled,
+        },
     })
+}
+
+/// A process' use of each GPU: engines, memory, and what it wanted in a
+/// card's own memory but keeps in system memory.
+pub fn process_gpus(snap: &Snapshot, key: ProcKey) -> Vec<Value> {
+    let Some(used) = snap.system.gpu_processes.get(&key) else {
+        return Vec::new();
+    };
+    used.adapters
+        .iter()
+        .map(|a| {
+            let gpu = snap.system.gpus.get(a.gpu);
+            json!({
+                "gpu": gpu.map(|g| &*g.name),
+                "usage_percent": pct(a.usage),
+                "engines": a.engines.iter().enumerate().filter(|(_, u)| **u > 0.0).map(|(i, u)| json!({
+                    "engine": gpu.and_then(|g| g.engines.get(i)).map(|e| &*e.name),
+                    "usage_percent": pct(*u),
+                })).collect::<Vec<_>>(),
+                "dedicated_bytes": a.dedicated,
+                "shared_bytes": a.shared,
+                "spilled_bytes": a.spilled,
+                "budget_bytes": (a.budget > 0).then_some(a.budget),
+            })
+        })
+        .collect()
 }
 
 pub fn cpu_times(c: &CpuTimes) -> Value {

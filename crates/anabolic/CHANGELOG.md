@@ -4,6 +4,52 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
+## 0.8.5 (2026-12-16)
+
+The GPU in full: who holds its video memory and what had to be kept out
+of it when it was full, its clocks and what holds them back; and three
+checkup items for graphics.
+
+- **Video memory per process.** The process list has GPU memory and Shared
+  GPU columns, counted as Task Manager's Details tab counts them (GPU
+  memory is on by default, beside GPU; `--sort vram` starts sorted by it).
+  Overview's apps have a VRAM column. A process' details show each GPU it
+  uses: the engines working for it, its memory there, and how much the
+  system lets it have.
+- **When video memory is full.** A program that wants more of a card's
+  memory than fits keeps the rest in system memory, and the card reads it
+  across PCIe, many times slower: a common cause of stutter in games.
+  Anabolic reads how much each process had to keep out (Windows' video
+  memory manager counts it), shows it on the GPU page, turns the process'
+  GPU memory cell red, and the Stutters page names it for a stutter that
+  happened meanwhile. Tried by filling a 16 GB card past its size.
+- **The GPU page** shows who holds its memory, by program, beside what no
+  process' statistics count; shared memory over time, with what was kept
+  out; the clock over time and the memory clock; power against its limit;
+  for NVIDIA's cards the power limit, performance state, what holds the
+  clock back (its power limit, its temperature...), the memory
+  controller's load and PCIe traffic each way; and how many times its
+  driver was reset since Windows started. The processor's own GPU is told
+  apart from a card, by the memory the firmware set aside for it.
+- **History** keeps each process' and program's GPU memory, and the most a
+  GPU had in use and had kept out; a process' history draws its program's
+  GPU memory. Days recorded by earlier versions still read.
+- **Crashes**: the errors NVIDIA's driver logs on its GPU (nvlddmkm,
+  events 13 and 153). They come by the dozen; each burst is one line,
+  saying how many and over how long.
+- **Checkup**:
+  - a program drawing on the processor's own GPU while a graphics card
+    sits by, and whether Windows' graphics settings give it the
+    power-saving GPU;
+  - a monitor plugged into the motherboard instead of the card;
+  - display driver resets and GPU errors in the last 7 days.
+- **MCP**: get_gpus has the clocks, power, NVIDIA's readings, what was
+  kept out of video memory, and the 10 processes holding the most of it;
+  get_process each GPU a process uses; list_processes sorts by vram; the
+  history tools carry GPU memory.
+- The GPU thread now asks each process that uses a GPU for its memory as
+  well: about 7 ms of work a second on a PC with 900 processes, from 4.
+
 ## 0.8.2 (2026-12-14)
 
 Lighter on the PC it watches: less processor time, and no longer a

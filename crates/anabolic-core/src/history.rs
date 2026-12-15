@@ -71,6 +71,11 @@ pub struct GpuHistory {
     pub usage: Ring,
     pub engines: Vec<Ring>,
     pub dedicated: Ring,
+    pub shared: Ring,
+    /// Bytes programs keep out of its memory as it is full.
+    pub spilled: Ring,
+    /// MHz; empty when the driver does not tell.
+    pub clock: Ring,
     /// °C; empty when the GPU reports none.
     pub temperature: Ring,
 }
@@ -137,6 +142,9 @@ impl History {
                     usage: Ring::new(capacity),
                     engines: (0..engines).map(|_| Ring::new(capacity)).collect(),
                     dedicated: Ring::new(capacity),
+                    shared: Ring::new(capacity),
+                    spilled: Ring::new(capacity),
+                    clock: Ring::new(capacity),
                     temperature: Ring::new(capacity),
                 })
                 .collect(),

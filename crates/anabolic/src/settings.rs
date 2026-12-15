@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Bumped when stored settings need migrating.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 /// Commands Run new task remembers.
 pub const RUN_HISTORY: usize = 20;
 /// Characters a watched port's name keeps.
@@ -53,6 +53,10 @@ pub enum Col {
     Net,
     Io,
     Gpu,
+    /// The GPU memory it holds, in the GPUs' own memory and in system
+    /// memory they map.
+    GpuMemory,
+    GpuShared,
     Threads,
     Handles,
     HandleTrend,
@@ -69,7 +73,7 @@ pub enum Col {
 }
 
 impl Col {
-    pub const ALL: [Col; 25] = [
+    pub const ALL: [Col; 27] = [
         Col::Name,
         Col::Status,
         Col::Pid,
@@ -82,6 +86,8 @@ impl Col {
         Col::Net,
         Col::Io,
         Col::Gpu,
+        Col::GpuMemory,
+        Col::GpuShared,
         Col::Threads,
         Col::Handles,
         Col::HandleTrend,
@@ -97,6 +103,10 @@ impl Col {
         Col::CommandLine,
     ];
 
+    /// Where `GpuMemory` and `GpuShared` went into `ALL` (version 6): the
+    /// columns after them moved up two.
+    const GPU_MEMORY_AT: u8 = 12;
+
     pub fn title(self) -> &'static str {
         match self {
             Col::Name => "Name",
@@ -111,6 +121,8 @@ impl Col {
             Col::Net => "Network",
             Col::Io => "I/O",
             Col::Gpu => "GPU",
+            Col::GpuMemory => "GPU memory",
+            Col::GpuShared => "Shared GPU",
             Col::Threads => "Threads",
             Col::Handles => "Handles",
             Col::HandleTrend => "Handles/min",
@@ -156,6 +168,15 @@ impl Col {
                 "TCP/UDP bytes sent + received per second (kernel network trace, needs admin)."
             }
             Col::Gpu => "Busiest GPU engine the process uses, across all GPUs (like Task Manager).",
+            Col::GpuMemory => {
+                "Dedicated GPU memory: what the process holds in the graphics cards' own memory \
+                 (video memory, VRAM), as Task Manager's Details tab counts it. Red when part of \
+                 what it wanted there is kept in system memory because the card's is full."
+            }
+            Col::GpuShared => {
+                "Shared GPU memory: system memory the process lets a GPU use. It grows when a \
+                 card's own memory runs out."
+            }
             Col::HandleTrend => {
                 "Smoothed change of the handle count per minute. A steady positive value is a leak."
             }
@@ -176,6 +197,8 @@ impl Col {
                 | Col::Net
                 | Col::Io
                 | Col::Gpu
+                | Col::GpuMemory
+                | Col::GpuShared
                 | Col::Threads
                 | Col::Handles
                 | Col::HandleTrend
@@ -201,6 +224,8 @@ impl Col {
             | Col::Disk
             | Col::Net
             | Col::Io
+            | Col::GpuMemory
+            | Col::GpuShared
             | Col::CpuTime => 92.0,
             Col::Priority | Col::Integrity => 90.0,
             Col::Status => 120.0,
@@ -612,6 +637,7 @@ impl Default for Settings {
                 Col::Disk,
                 Col::Net,
                 Col::Gpu,
+                Col::GpuMemory,
                 Col::Threads,
                 Col::Handles,
                 Col::User,
@@ -682,6 +708,27 @@ impl Settings {
                 .map_or(0, |i| i + 1);
             self.columns.insert(at, Col::Status);
         }
+        if self.version < 6 {
+            // v6 added the GPU memory columns, GPU memory on by default
+            // beside GPU (where GPU shows). Widths are kept by place in
+            // `Col::ALL`: the columns after the new ones moved up two.
+            if !self.columns.contains(&Col::GpuMemory)
+                && let Some(i) = self.columns.iter().position(|&c| c == Col::Gpu)
+            {
+                self.columns.insert(i + 1, Col::GpuMemory);
+            }
+            if let Some(t) = self.tables.get_mut("processes") {
+                let at = Col::GPU_MEMORY_AT as usize;
+                if t.widths.len() > at {
+                    t.widths.splice(at..at, [0.0, 0.0]);
+                }
+                for c in &mut t.order {
+                    if *c >= Col::GPU_MEMORY_AT {
+                        *c += 2;
+                    }
+                }
+            }
+        }
         self.version = VERSION;
         self.interval_ms = self.interval_ms.clamp(100, 60_000);
         self.memory_alert_pct = self.memory_alert_pct.clamp(50.0, 99.0);
@@ -738,5 +785,52 @@ mod tests {
         s.sanitize();
         assert!(!s.columns.contains(&Col::Status));
         assert_eq!(Settings::default().columns[1], Col::Status);
+    }
+
+    #[test]
+    fn gpu_memory_comes_in_beside_gpu_and_widths_stay_with_their_columns() {
+        let threads = Col::ALL.iter().position(|&c| c == Col::Threads).unwrap();
+        let gpu = Col::ALL.iter().position(|&c| c == Col::Gpu).unwrap();
+        // Before v6 Threads sat where GPU memory is now.
+        let old_threads = threads - 2;
+        let mut widths = vec![0.0; old_threads + 1];
+        widths[gpu] = 70.0;
+        widths[old_threads] = 99.0;
+        let mut s = Settings {
+            version: 5,
+            columns: vec![Col::Name, Col::Status, Col::Cpu, Col::Gpu, Col::Threads],
+            ..Settings::default()
+        };
+        s.tables.insert(
+            "processes".into(),
+            TableLayout {
+                order: vec![0, old_threads as u8],
+                widths,
+            },
+        );
+        s.sanitize();
+        assert_eq!(
+            s.columns,
+            [
+                Col::Name,
+                Col::Status,
+                Col::Cpu,
+                Col::Gpu,
+                Col::GpuMemory,
+                Col::Threads
+            ]
+        );
+        let t = &s.tables["processes"];
+        assert_eq!(t.widths[gpu], 70.0);
+        assert_eq!(t.widths[threads], 99.0);
+        assert_eq!(t.order, [0, threads as u8]);
+        // Without the GPU column, nothing is added.
+        let mut s = Settings {
+            version: 5,
+            columns: vec![Col::Name, Col::Cpu],
+            ..Settings::default()
+        };
+        s.sanitize();
+        assert_eq!(s.columns, [Col::Name, Col::Cpu]);
     }
 }

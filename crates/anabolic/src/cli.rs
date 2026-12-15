@@ -208,8 +208,8 @@ const COMMANDS: &[Command] = &[
         usage: "[FILTER] [--sort KEY] [--limit N] [--all]",
         about: "Processes, the busiest first",
         details: "  FILTER       part of the name, path, command line or user, or a PID\n  \
-                  --sort KEY   cpu (the default), memory, private, disk, network, gpu, handles, \
-                  threads, name or pid\n  --limit N    how many (default 40)\n  --all        \
+                  --sort KEY   cpu (the default), memory, private, disk, network, gpu, vram, \
+                  handles, threads, name or pid\n  --limit N    how many (default 40)\n  --all        \
                   also those that exited a moment ago",
         group: Group::Look,
         plan: |a| {

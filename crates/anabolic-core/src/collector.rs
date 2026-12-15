@@ -881,6 +881,7 @@ impl State {
             let disk_before = before.disk.unwrap_or_default();
 
             let (io, disk) = (sample.io, sample.disk);
+            let gpu_use = gpu_share.get(&key);
             let info = ProcessInfo {
                 key,
                 pid,
@@ -942,7 +943,10 @@ impl State {
                     0
                 },
                 handles_per_min: tracked.handle_rate,
-                gpu: gpu_share.get(&key).copied().unwrap_or(0.0),
+                gpu: gpu_use.map_or(0.0, |g| g.usage),
+                gpu_dedicated: gpu_use.map_or(0, |g| g.dedicated),
+                gpu_shared: gpu_use.map_or(0, |g| g.shared),
+                gpu_spilled: gpu_use.map_or(0, |g| g.spilled),
                 net_rx_rate: net_rx as f64 / secs,
                 net_tx_rate: net_tx as f64 / secs,
                 net_rx_total: tracked.net_rx_total,
@@ -1042,6 +1046,8 @@ impl State {
         system.page_files = self.page_files.clone();
         system.net = self.net.sample(secs);
         system.gpus = self.gpu.sample();
+        gpu::add_spilled(&mut system.gpus, &gpu_share);
+        system.gpu_processes = gpu_share.clone();
         system.sensors = sensors::merge(&self.sensors.load(), &system.gpus, &system.disks);
         system.cpu_temperature = sensors::cpu_sensor(&system.sensors).map(|s| s.value);
         system.net_trace_error = self.net_trace_error.clone();
@@ -1147,6 +1153,10 @@ impl State {
                     ring.push(engine.usage);
                 }
                 gh.dedicated.push(gs.dedicated_used as f32);
+                gh.shared.push(gs.shared_used as f32);
+                gh.spilled.push(gs.spilled as f32);
+                gh.clock
+                    .push_or_hold((gs.clock_mhz > 0).then_some(gs.clock_mhz as f32));
                 gh.temperature.push_or_hold(gs.temperature);
             }
             self.published_history = Arc::new(self.history.clone());

@@ -905,6 +905,16 @@ fn bucket_tooltip(ui: &mut Ui, b: &Bucket, t: u32) {
             if b.gpu_max > 0.0 {
                 row("GPU", theme::GPU, format!("{:.0} % peak", b.gpu_max));
             }
+            if b.gpu_memory > 0 {
+                let mut text = format!("{} peak", fmt::bytes(b.gpu_memory));
+                if b.gpu_spilled > 0 {
+                    text.push_str(&format!(
+                        "; full, {} kept in system memory",
+                        fmt::bytes(b.gpu_spilled)
+                    ));
+                }
+                row("GPU memory", theme::MEMORY, text);
+            }
         });
     let mut busiest: Vec<_> = b.processes.iter().filter(|p| p.cpu_avg >= 0.1).collect();
     busiest.sort_by(|a, b| b.cpu_avg.total_cmp(&a.cpu_avg));
@@ -984,6 +994,7 @@ fn summarize(l: &Loaded, from: u32, to: u32) -> Summary {
         disk: u64,
         net: u64,
         gpu: f64,
+        gpu_memory: u64,
     }
     let mut s = Summary::default();
     let mut by: HashMap<(u32, Arc<str>), Acc> = HashMap::new();
@@ -1011,6 +1022,7 @@ fn summarize(l: &Loaded, from: u32, to: u32) -> Summary {
             a.disk += p.disk;
             a.net += p.net;
             a.gpu += p.gpu_avg as f64 * secs;
+            a.gpu_memory = a.gpu_memory.max(p.gpu_memory);
         }
         for e in &b.started {
             s.event_count += e.count;
@@ -1070,7 +1082,8 @@ fn summarize(l: &Loaded, from: u32, to: u32) -> Summary {
         s.disk = leads(&|a| a.io as f64, &|_| 0.0, 0.0);
     }
     s.net_leads = leads(&|a| a.net as f64, &|_| 0.0, 0.0);
-    s.gpu = leads(&|a| a.gpu / secs, &|_| 0.0, 0.05);
+    // The peak column holds its GPU memory.
+    s.gpu = leads(&|a| a.gpu / secs, &|a| a.gpu_memory as f64, 0.05);
     s
 }
 
@@ -1156,8 +1169,25 @@ fn tables(ui: &mut Ui, s: &Summary, snap: &Snapshot, out: &mut Vec<UiCmd>) {
         ui.add_space(gap);
         ui.vertical(|ui| {
             ui.set_width(width);
+            let memory = |l: &Lead| {
+                if l.peak > 0.0 {
+                    format!("{} memory", fmt::bytes(l.peak as u64))
+                } else {
+                    String::new()
+                }
+            };
+            let memory: &dyn Fn(&Lead) -> String = &memory;
             table(
-                ui, "GPU", "Average", &s.gpu, name, value, &rate, None, snap, out,
+                ui,
+                "GPU",
+                "Average",
+                &s.gpu,
+                name,
+                value,
+                &rate,
+                Some(memory),
+                snap,
+                out,
             );
         });
         ui.add_space(gap);

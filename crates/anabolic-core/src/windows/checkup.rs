@@ -52,8 +52,155 @@ pub fn checks() -> Vec<Check> {
     out.extend(ethernet());
     out.extend(mouse());
     out.extend(timer());
-    out.extend(drawing());
+    let gpus = crate::gpu::adapters();
+    out.extend(drawing(&gpus));
+    out.extend(monitors(&gpus));
+    out.extend(gpu_trouble());
     out
+}
+
+/// A machine with both the processor's own GPU and a graphics card: the
+/// card's name, if so.
+fn card_beside_integrated(gpus: &[crate::gpu::GpuBrief]) -> Option<&str> {
+    if !gpus.iter().any(|g| g.integrated) {
+        return None;
+    }
+    gpus.iter().find(|g| !g.integrated).map(|g| &*g.name)
+}
+
+/// Monitors plugged into the motherboard while a graphics card is in: a
+/// game drawn on the card has each frame copied across to be shown.
+fn monitors(gpus: &[crate::gpu::GpuBrief]) -> Option<Check> {
+    let card = card_beside_integrated(gpus)?;
+    let integrated = |name: &str| gpus.iter().any(|g| g.integrated && &*g.name == name);
+    let displays = crate::displays::displays();
+    if displays.is_empty() {
+        return None;
+    }
+    let label = |d: &crate::displays::Display| {
+        if d.name.is_empty() {
+            d.device.trim_start_matches(r"\\.\").to_string()
+        } else {
+            d.name.clone()
+        }
+    };
+    let on_board: Vec<&crate::displays::Display> =
+        displays.iter().filter(|d| integrated(&d.gpu)).collect();
+    let key = "monitor-gpu";
+    let title = "Monitors and the graphics card";
+    Some(match on_board.iter().find(|d| d.primary) {
+        Some(main) => Check::new(
+            key,
+            Area::Displays,
+            title,
+            Verdict::Consider,
+            format!(
+                "{}, the main monitor, is plugged into the motherboard (the processor's GPU)",
+                label(main)
+            ),
+            format!(
+                "A game drawn on the {card} has every frame copied over to the processor's GPU to \
+be shown: some frame rate and a little delay are lost, and the card's own display features (G-SYNC, \
+FreeSync) do not apply."
+            ),
+        )
+        .fix(Fix::Hand(
+            "Move the monitor's cable from the motherboard's video output to one on the graphics \
+card."
+                .into(),
+        )),
+        None if !on_board.is_empty() => Check::new(
+            key,
+            Area::Displays,
+            title,
+            Verdict::Info,
+            format!(
+                "{} on the motherboard; the main monitor on the card",
+                on_board.iter().map(|d| label(d)).collect::<Vec<_>>().join(", ")
+            ),
+            "Fine for a second screen. A game moved onto it has each frame copied over from the \
+card.",
+        ),
+        None => Check::new(
+            key,
+            Area::Displays,
+            title,
+            Verdict::Good,
+            format!("Every monitor is plugged into the {card}"),
+            "",
+        ),
+    })
+}
+
+/// The display driver's resets and the GPU's errors over the last week, as
+/// the Crashes page has them (a report Error Reporting logs again and again
+/// counts once, a burst of errors once).
+fn gpu_trouble() -> Option<Check> {
+    use crate::crashes::CrashKind;
+    const DAYS: i64 = 7;
+    let crashes = crate::crashes::read().ok()?;
+    let since = crate::sysinfo::now_filetime() - DAYS * 86_400 * 10_000_000;
+    let recent = || crashes.crashes.iter().filter(|c| c.at >= since);
+    // The display driver's own (Display 4101, no code) and a graphics
+    // engine's timeouts; not the other drivers Windows recovered.
+    let resets: Vec<i64> = recent()
+        .filter(|c| {
+            c.kind == CrashKind::DriverReset
+                && c.code.is_none_or(|code| matches!(code, 0x117 | 0x141))
+        })
+        .map(|c| c.at)
+        .collect();
+    let errors: Vec<i64> = recent()
+        .filter(|c| c.kind == CrashKind::GpuError)
+        .map(|c| c.at)
+        .collect();
+    let key = "gpu-errors";
+    let title = "Display driver resets and GPU errors";
+    let Some(&last) = resets.iter().chain(&errors).max() else {
+        return Some(Check::new(
+            key,
+            Area::Graphics,
+            title,
+            Verdict::Good,
+            format!("None in the last {DAYS} days"),
+            "",
+        ));
+    };
+    let mut parts = Vec::new();
+    match resets.len() {
+        0 => {}
+        1 => parts.push("1 driver reset".to_string()),
+        n => parts.push(format!("{n} driver resets")),
+    }
+    match errors.len() {
+        0 => {}
+        1 => parts.push("GPU errors once".to_string()),
+        2 => parts.push("GPU errors twice".to_string()),
+        n => parts.push(format!("GPU errors {n} times")),
+    }
+    let when = crate::sysinfo::local_time(last)
+        .map(|t| t.chars().take(16).collect::<String>())
+        .unwrap_or_default();
+    Some(
+        Check::new(
+            key,
+            Area::Graphics,
+            title,
+            Verdict::Consider,
+            format!(
+                "{} in the last {DAYS} days, the last at {when}",
+                parts.join(" and ")
+            ),
+            "The driver recovered each time, with a black screen for a moment or a game that \
+closed. Many point at the driver, an overclock or undervolt, the card's power or its heat. The \
+Crashes page lists them.",
+        )
+        .fix(Fix::Hand(
+            "Reinstall the graphics driver cleanly (its maker's installer offers a clean \
+install), and undo any overclock or undervolt to see whether they stop."
+                .into(),
+        )),
+    )
 }
 
 /// How long `drawing` watches.
@@ -65,14 +212,36 @@ const DRAWING_FPS: f32 = 20.0;
 /// animation, a video or a page nobody is looking at keeps the graphics
 /// card busy, costs power and can take frames from a game. Watched for a
 /// few seconds through the graphics runtimes' own events, as the Stutters
-/// page does: no program is opened.
-fn drawing() -> Option<Check> {
+/// page does: no program is opened for it.
+///
+/// Where there is the processor's GPU and a graphics card, the same few
+/// seconds tell which one each drawing program works on: a game left on the
+/// processor's own runs a fraction as fast. That is read from the GPUs'
+/// statistics, for which each process is opened to query only.
+fn drawing(gpus: &[crate::gpu::GpuBrief]) -> Vec<Check> {
     use std::collections::HashMap;
     use std::sync::Arc;
-    let mut tracer = crate::frames::FrameTracer::start_as("Anabolic-Drawing", true).ok()?;
+    let mut out = Vec::new();
+    let Ok(mut tracer) = crate::frames::FrameTracer::start_as("Anabolic-Drawing", true) else {
+        return out;
+    };
+    let watching = card_beside_integrated(gpus).map(|_| {
+        let mut scanner = crate::scan::ProcessScanner::new();
+        let pids: Vec<u32> = match scanner.refresh() {
+            Ok(()) => scanner
+                .entries()
+                .map(|e| e.pid())
+                .filter(|&p| p > 4)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        std::thread::spawn(move || crate::gpu::watch_processes(&pids, DRAWING_WATCH))
+    });
     std::thread::sleep(DRAWING_WATCH);
     let mut scanner = crate::scan::ProcessScanner::new();
-    scanner.refresh().ok()?;
+    if scanner.refresh().is_err() {
+        return out;
+    }
     // pid -> (parent, file name)
     let procs: HashMap<u32, (u32, String)> = scanner
         .entries()
@@ -107,7 +276,10 @@ fn drawing() -> Option<Check> {
         }
     }
     seen.sort_by(|a, b| b.1.total_cmp(&a.1));
-    Some(if seen.is_empty() {
+    if let Some(usage) = watching.and_then(|w| w.join().ok()) {
+        out.extend(on_integrated(&stats, &procs, gpus, &usage));
+    }
+    out.push(if seen.is_empty() {
         Check::new(
             "drawing-in-background",
             Area::Graphics,
@@ -143,7 +315,107 @@ stops drawing.",
         .fix(Fix::Hand(
             "Minimize or close its window, or turn its animations off".into(),
         ))
-    })
+    });
+    out
+}
+
+/// Programs that drew their frames on the processor's own GPU while a
+/// graphics card was there: from how much each drew on each GPU (`usage`,
+/// pid -> (GPU, busiest drawing engine percent)).
+fn on_integrated(
+    stats: &crate::frames::FrameStats,
+    procs: &std::collections::HashMap<u32, (u32, String)>,
+    gpus: &[crate::gpu::GpuBrief],
+    usage: &std::collections::HashMap<u32, Vec<(usize, f32)>>,
+) -> Option<Check> {
+    let card = card_beside_integrated(gpus)?;
+    let me = std::process::id();
+    let mut drew_any = false;
+    // (program, its GPU, frames a second)
+    let mut found: Vec<(String, String, f32)> = Vec::new();
+    for p in &stats.processes {
+        // The desktop's compositor draws on the GPU the monitors hang off.
+        if p.fps < DRAWING_FPS || p.pid == me || p.name.eq_ignore_ascii_case("dwm.exe") {
+            continue;
+        }
+        let Some(used) = usage.get(&p.pid) else {
+            continue;
+        };
+        drew_any = true;
+        let most = |integrated: bool| {
+            used.iter()
+                .filter(|(g, _)| gpus.get(*g).is_some_and(|g| g.integrated == integrated))
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .copied()
+        };
+        let on_card = most(false).map_or(0.0, |(_, u)| u);
+        if let Some((gpu, drew)) = most(true)
+            && drew >= 1.0
+            && drew > on_card
+        {
+            let app = owner(procs, p.pid);
+            let name = procs.get(&app).map_or(&*p.name, |(_, n)| n.as_str());
+            if !found.iter().any(|(n, _, _)| n.eq_ignore_ascii_case(name)) {
+                found.push((name.to_string(), gpus[gpu].name.to_string(), p.fps));
+            }
+        }
+    }
+    let key = "drawing-gpu";
+    let title = "Programs on the processor's GPU";
+    if found.is_empty() {
+        return drew_any.then(|| {
+            Check::new(
+                key,
+                Area::Graphics,
+                title,
+                Verdict::Good,
+                format!("The programs drawing work on the {card}"),
+                "",
+            )
+        });
+    }
+    found.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let now = found
+        .iter()
+        .map(|(name, gpu, fps)| format!("{name} draws on {gpu}, {fps:.0} frames a second"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut why = format!(
+        "The processor's own GPU is a fraction as fast as the {card}, which sits by: a game there \
+runs slowly. Windows picks the GPU for each program unless the program chooses itself."
+    );
+    let saving = power_saving_choices();
+    if let Some((name, _, _)) = found
+        .iter()
+        .find(|(name, _, _)| saving.iter().any(|s| s.eq_ignore_ascii_case(name)))
+    {
+        why.push_str(&format!(
+            " Windows' graphics settings give {name} the power-saving GPU."
+        ));
+    }
+    Some(
+        Check::new(key, Area::Graphics, title, Verdict::Consider, now, why).fix(Fix::open(
+            "Graphics settings: High performance",
+            "ms-settings:display-advancedgraphics",
+        )),
+    )
+}
+
+/// The programs Windows' graphics settings give the power-saving GPU, by
+/// file name.
+fn power_saving_choices() -> Vec<String> {
+    let Some(key) = reg::open(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\DirectX\UserGpuPreferences",
+        false,
+    ) else {
+        return Vec::new();
+    };
+    reg::values(&key)
+        .into_iter()
+        .filter(|(_, v)| matches!(v, reg::Value::Text(t) if t.contains("GpuPreference=1;")))
+        .filter_map(|(path, _)| Some(path.rsplit('\\').next()?.to_string()))
+        .collect()
 }
 
 /// The program a drawing process belongs to: up through parents of the same
@@ -820,6 +1092,68 @@ off.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_programs_drawing_on_the_processors_gpu() {
+        use crate::frames::{FrameStats, PresentApi, ProcessFrames};
+        use crate::gpu::GpuBrief;
+        use std::collections::HashMap;
+        let frames = |pid, name: &str, fps| ProcessFrames {
+            pid,
+            name: name.into(),
+            api: PresentApi::Dxgi,
+            fps,
+            avg_ms: 1000.0 / fps,
+            p99_ms: 0.0,
+            low_fps: 0.0,
+            max_ms: 0.0,
+            stutters: 0,
+            frame_times: std::sync::Arc::from(Vec::new()),
+            window: None,
+        };
+        let stats = FrameStats {
+            processes: vec![
+                frames(10, "game.exe", 60.0),
+                frames(11, "browser.exe", 60.0),
+                frames(12, "dwm.exe", 144.0),
+                frames(13, "slow.exe", 5.0),
+            ],
+            ..Default::default()
+        };
+        let procs: HashMap<u32, (u32, String)> = [10, 11, 12, 13]
+            .map(|pid| (pid, (1, format!("p{pid}.exe"))))
+            .into();
+        let gpus = vec![
+            GpuBrief {
+                name: "NVIDIA GeForce RTX 5080".into(),
+                integrated: false,
+            },
+            GpuBrief {
+                name: "AMD Radeon(TM) Graphics".into(),
+                integrated: true,
+            },
+        ];
+        // The game draws on the integrated GPU; the browser on the card,
+        // decoding a little on the other; dwm and the slow one do not count.
+        let usage: HashMap<u32, Vec<(usize, f32)>> = [
+            (10, vec![(1, 40.0)]),
+            (11, vec![(0, 12.0), (1, 2.0)]),
+            (12, vec![(1, 30.0)]),
+            (13, vec![(1, 30.0)]),
+        ]
+        .into();
+        let check = on_integrated(&stats, &procs, &gpus, &usage).unwrap();
+        assert_eq!(check.verdict, Verdict::Consider);
+        assert!(check.now.contains("p10.exe draws on AMD"), "{}", check.now);
+        assert!(!check.now.contains("p11.exe"), "{}", check.now);
+        assert!(!check.now.contains("p12.exe") && !check.now.contains("p13.exe"));
+
+        let on_card: HashMap<u32, Vec<(usize, f32)>> = [(10, vec![(0, 40.0)])].into();
+        let check = on_integrated(&stats, &procs, &gpus, &on_card).unwrap();
+        assert_eq!(check.verdict, Verdict::Good);
+        // One GPU kind only: nothing to tell.
+        assert!(on_integrated(&stats, &procs, &gpus[..1], &usage).is_none());
+    }
 
     #[test]
     fn reads_offered_speeds() {

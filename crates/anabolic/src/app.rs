@@ -607,6 +607,7 @@ impl App {
             Some("private") => Some(Col::Private),
             Some("handles") => Some(Col::Handles),
             Some("gpu") => Some(Col::Gpu),
+            Some("vram") => Some(Col::GpuMemory),
             Some("net") => Some(Col::Net),
             Some("name") => Some(Col::Name),
             _ => None,

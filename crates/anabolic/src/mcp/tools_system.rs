@@ -232,9 +232,23 @@ fn gpus_json(snap: &Snapshot) -> Vec<Value> {
             json!({
                 "name": &*g.name,
                 "usage_percent": pct(g.usage),
+                "integrated": g.integrated,
                 "dedicated_used_bytes": g.dedicated_used,
                 "dedicated_total_bytes": g.dedicated_total,
                 "shared_used_bytes": g.shared_used,
+                "shared_total_bytes": g.shared_total,
+                "spilled_bytes": g.spilled,
+                "clock_mhz": (g.clock_mhz > 0).then_some(g.clock_mhz),
+                "clock_max_mhz": (g.clock_max_mhz > 0).then_some(g.clock_max_mhz),
+                "memory_clock_mhz": (g.memory_clock_mhz > 0).then_some(g.memory_clock_mhz),
+                "power_percent_of_limit": g.power_pct.map(pct),
+                "power_limit_watts": g.power_limit_w.map(pct),
+                "performance_state": g.pstate.map(|p| format!("P{p}")),
+                "clock_held_back_by": g.held_back.map(|h| h.words()),
+                "memory_controller_load_percent": g.memory_load.map(pct),
+                "pcie_receive_bps": g.pcie_rx_rate.map(f64::round),
+                "pcie_send_bps": g.pcie_tx_rate.map(f64::round),
+                "driver_resets_since_boot": g.resets,
                 "temperature_c": g.temperature.map(pct),
                 "sensors": g.sensors.iter().map(sensor_json).collect::<Vec<_>>(),
                 "engines": g.engines.iter().filter(|e| e.usage > 0.0).map(|e| json!({
@@ -1050,11 +1064,16 @@ impl AnabolicMcp {
 
     #[tool(
         description = "GPUs right now: each adapter's usage, its engines (3D, copy, video...), \
-                       dedicated and shared memory and temperature, as far as its driver reports \
-                       them, and the 10 processes using the GPU most. A live snapshot; the list is \
-                       empty on a machine without a GPU the system can read. Use it when a game or \
-                       program is held back on the GPU side; get_displays covers the monitors, \
-                       get_sensors every temperature, get_hardware the processor and board.",
+                       dedicated (video) and shared memory, clocks, temperature and power, and \
+                       for NVIDIA's also the power limit, performance state, what holds the clock \
+                       back, memory controller load and PCIe traffic, as far as the driver \
+                       reports them; the 10 processes using the GPU most, the 10 holding the most \
+                       video memory, and those spilling: bytes a process wanted in the card's \
+                       own memory but keeps in system memory as it is full (spilled_bytes, a \
+                       common cause of stutter). A live snapshot; the list is empty on a machine \
+                       without a GPU the system can read. get_process shows one process' use of \
+                       each GPU; get_displays covers the monitors, get_sensors every \
+                       temperature, get_hardware the processor and board.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1070,6 +1089,8 @@ impl AnabolicMcp {
         ok(json!({
             "gpus": gpus_json(&snap),
             "busiest_processes": top_by(&snap, 10, |p| p.gpu as f64),
+            "most_gpu_memory_bytes": top_by(&snap, 10, |p| p.gpu_dedicated as f64),
+            "spilling_bytes": top_by(&snap, 10, |p| p.gpu_spilled as f64),
         }))
     }
 
@@ -1327,11 +1348,14 @@ impl AnabolicMcp {
         }
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
         // Each hour and each day added up: the minutes would be too many.
-        let mut hours: Vec<(u64, f64, f64, f32, u64, u64, u64)> = Vec::new();
+        // (hour, CPU percent-seconds, seconds, CPU peak, private peak,
+        // disk and I/O bytes, network bytes, GPU memory peak)
+        type Hour = (u64, f64, f64, f32, u64, u64, u64, u64);
+        let mut hours: Vec<Hour> = Vec::new();
         for r in &records {
             let hour = r.start - r.start % 3600;
             if hours.last().is_none_or(|h| h.0 != hour) {
-                hours.push((hour, 0.0, 0.0, 0.0, 0, 0, 0));
+                hours.push((hour, 0.0, 0.0, 0.0, 0, 0, 0, 0));
             }
             let h = hours.last_mut().unwrap();
             h.1 += r.cpu_avg as f64 * r.secs as f64;
@@ -1340,15 +1364,16 @@ impl AnabolicMcp {
             h.4 = h.4.max(r.private);
             h.5 += r.disk.max(r.io);
             h.6 += r.net;
+            h.7 = h.7.max(r.gpu_memory);
         }
         let at = |unix: u64| {
             anabolic_core::sysinfo::local_time((unix as i64 + 11_644_473_600) * 10_000_000)
         };
-        let mut by_day: Vec<(String, f64, u64, u64, u64, u32)> = Vec::new();
+        let mut by_day: Vec<(String, f64, u64, u64, u64, u32, u64)> = Vec::new();
         for r in &records {
             let day = anabolic_core::recorder::local_day(r.start).0;
             if by_day.last().is_none_or(|d| d.0 != day) {
-                by_day.push((day, 0.0, 0, 0, 0, 0));
+                by_day.push((day, 0.0, 0, 0, 0, 0, 0));
             }
             let d = by_day.last_mut().unwrap();
             d.1 += r.cpu_avg as f64 / 100.0 * r.secs as f64 * cores;
@@ -1356,6 +1381,7 @@ impl AnabolicMcp {
             d.3 += r.disk.max(r.io);
             d.4 += r.net;
             d.5 += 1;
+            d.6 = d.6.max(r.gpu_memory);
         }
         ok(json!({
             "name": name,
@@ -1365,6 +1391,7 @@ impl AnabolicMcp {
                 "private_max_bytes": d.2,
                 "disk_and_io_bytes": d.3,
                 "network_bytes": d.4,
+                "gpu_memory_max_bytes": d.6,
                 "minutes_recorded": d.5,
             })).collect::<Vec<_>>(),
             "hours": hours.iter().map(|h| json!({
@@ -1374,6 +1401,7 @@ impl AnabolicMcp {
                 "private_max_bytes": h.4,
                 "disk_and_io_bytes": h.5,
                 "network_bytes": h.6,
+                "gpu_memory_max_bytes": h.7,
             })).collect::<Vec<_>>(),
         }))
     }
@@ -1447,11 +1475,14 @@ impl AnabolicMcp {
                     "net_received_bytes": b.net_rx,
                     "net_sent_bytes": b.net_tx,
                     "gpu_max_percent": pct(b.gpu_max),
+                    "gpu_memory_max_bytes": b.gpu_memory,
+                    "gpu_spilled_max_bytes": b.gpu_spilled,
                     "leading_processes": procs.iter().take(top).map(|p| json!({
                         "pid": p.pid, "name": &*p.name,
                         "cpu_average_percent": pct(p.cpu_avg), "cpu_max_percent": pct(p.cpu_max),
                         "private_bytes": p.private, "io_bytes": p.io, "disk_bytes": p.disk,
                         "net_bytes": p.net, "gpu_average_percent": pct(p.gpu_avg),
+                        "gpu_memory_max_bytes": p.gpu_memory,
                     })).collect::<Vec<_>>(),
                     "started": b.started.iter().map(|e| json!({ "pid": e.pid, "name": &*e.name, "count": e.count })).collect::<Vec<_>>(),
                     "exited": b.exited.iter().map(|e| json!({ "pid": e.pid, "name": &*e.name, "count": e.count })).collect::<Vec<_>>(),

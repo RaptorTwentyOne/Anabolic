@@ -633,6 +633,7 @@ fn general(
 
                 let ui = &mut cols[1];
                 counters(ui, p);
+                gpu_use(ui, p, snap);
                 let leaks: Vec<_> = growth.leaks_of(p.key).collect();
                 if !leaks.is_empty() {
                     ui.add_space(6.0);
@@ -771,6 +772,19 @@ fn counters(ui: &mut Ui, p: &ProcessInfo) {
             fmt::bytes(disk.write_bytes),
         );
     }
+    if p.gpu > 0.0 || p.gpu_dedicated > 0 || p.gpu_shared > 0 {
+        pair(
+            ui,
+            "GPU",
+            format!("{:.2} %", p.gpu),
+            "GPU memory",
+            format!(
+                "{} / {} shared",
+                fmt::bytes(p.gpu_dedicated),
+                fmt::bytes(p.gpu_shared)
+            ),
+        );
+    }
     pair(
         ui,
         "Threads",
@@ -782,6 +796,63 @@ fn counters(ui: &mut Ui, p: &ProcessInfo) {
             p.handles_per_min
         ),
     );
+}
+
+/// Its use of each GPU: the engines that worked for it and its memory
+/// there, and a warning when part of what it wanted in a card's own memory
+/// is kept in system memory.
+fn gpu_use(ui: &mut Ui, p: &ProcessInfo, snap: &Snapshot) {
+    let Some(used) = snap.system.gpu_processes.get(&p.key) else {
+        return;
+    };
+    for a in &used.adapters {
+        let Some(g) = snap.system.gpus.get(a.gpu) else {
+            continue;
+        };
+        ui.add_space(6.0);
+        ui.label(widgets::strong(&*g.name, theme::BODY));
+        let mut engines: Vec<(&str, f32)> = a
+            .engines
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| **u >= 0.1)
+            .filter_map(|(i, &u)| Some((&*g.engines.get(i)?.name, u)))
+            .collect();
+        engines.sort_by(|x, y| y.1.total_cmp(&x.1));
+        let work = if engines.is_empty() {
+            "No engine working for it".to_string()
+        } else {
+            engines
+                .iter()
+                .take(4)
+                .map(|(name, u)| format!("{name} {} %", fmt::cpu(*u)))
+                .collect::<Vec<_>>()
+                .join("  ·  ")
+        };
+        ui.label(RichText::new(work).color(theme::TEXT_WEAK));
+        let mut memory = format!(
+            "{} in the GPU's own memory, {} in system memory",
+            fmt::bytes(a.dedicated),
+            fmt::bytes(a.shared)
+        );
+        if a.budget > 0 {
+            memory.push_str(&format!("; it may use up to {}", fmt::bytes(a.budget)));
+        }
+        ui.label(RichText::new(memory).color(theme::TEXT_WEAK));
+        if a.spilled > 0 {
+            ui.horizontal(|ui| {
+                ui.label(widgets::icon(theme::icon::WARNING, 12.0).color(theme::ELEVATED_TEXT));
+                ui.label(
+                    RichText::new(format!(
+                        "{} it wanted in the card's memory is kept in system memory: the card's \
+                         is full",
+                        fmt::bytes(a.spilled)
+                    ))
+                    .color(theme::ELEVATED_TEXT),
+                );
+            });
+        }
+    }
 }
 
 fn parent_of<'a>(p: &ProcessInfo, snap: &'a Snapshot) -> Option<&'a ProcessInfo> {
