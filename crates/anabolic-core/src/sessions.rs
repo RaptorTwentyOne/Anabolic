@@ -195,11 +195,11 @@ impl Energy {
 
     /// What the processor drew on average, watts.
     pub fn cpu_watts(&self) -> Option<f32> {
-        (self.cpu_secs > 0.0).then(|| self.cpu_wh * 3600.0 / self.cpu_secs)
+        (self.cpu_secs > 0.0).then_some(self.cpu_wh * 3600.0 / self.cpu_secs)
     }
 
     pub fn gpu_watts(&self) -> Option<f32> {
-        (self.gpu_secs > 0.0).then(|| self.gpu_wh * 3600.0 / self.gpu_secs)
+        (self.gpu_secs > 0.0).then_some(self.gpu_wh * 3600.0 / self.gpu_secs)
     }
 
     /// Both together, watt-hours and watts on average.

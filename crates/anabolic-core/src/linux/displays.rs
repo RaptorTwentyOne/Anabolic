@@ -38,7 +38,7 @@ fn timing(d: &[u8]) -> Option<(u32, u32, f64)> {
     let v_active = d[5] as u32 | ((d[7] as u32 >> 4) << 8);
     let v_blank = d[6] as u32 | ((d[7] as u32 & 0xF) << 8);
     let total = ((h_active + h_blank) * (v_active + v_blank)) as f64;
-    (total > 0.0).then(|| (h_active, v_active, clock / total))
+    (total > 0.0).then_some((h_active, v_active, clock / total))
 }
 
 fn parse_edid(d: &[u8]) -> Option<Edid> {

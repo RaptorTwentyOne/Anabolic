@@ -83,7 +83,7 @@ fn mhz(hz: u64) -> u32 {
 
 /// Tenths of a degree, as the driver reports them; 0 is no sensor.
 fn deci_celsius(value: u32) -> Option<f32> {
-    (value > 0 && value < 2000).then(|| value as f32 / 10.0)
+    (value > 0 && value < 2000).then_some(value as f32 / 10.0)
 }
 
 /// How often the driver is asked for temperatures, fans and power: often

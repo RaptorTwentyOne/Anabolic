@@ -339,7 +339,7 @@ pub fn hardware_info() -> HardwareInfo {
                 cpu.max_mhz = cpu.max_mhz.max(s.u16(0x14).unwrap_or(0) as u32);
                 cpu.voltage = s
                     .u8(0x11)
-                    .and_then(|v| (v & 0x80 != 0).then(|| (v & 0x7F) as f32 / 10.0));
+                    .and_then(|v| (v & 0x80 != 0).then_some((v & 0x7F) as f32 / 10.0));
             }
             16 => {
                 memory.error_correction = error_correction(s.u8(0x06).unwrap_or(0));
