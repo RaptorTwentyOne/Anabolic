@@ -39,7 +39,7 @@ fn spawn<T: Send + 'static>(
         .name(name.into())
         .spawn(move || {
             let _ = tx.send(work());
-            ctx.request_repaint();
+            crate::repaint(&ctx);
         })
         .ok()
         .map(|_| rx)

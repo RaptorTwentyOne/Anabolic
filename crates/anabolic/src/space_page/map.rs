@@ -156,7 +156,7 @@ impl Worker {
                     {
                         break;
                     }
-                    ctx.request_repaint();
+                    crate::repaint(&ctx);
                 }
             })
             .ok()?;

@@ -283,6 +283,7 @@ pub fn show(
     growth: &anabolic_core::growth::Growth,
     blocked: &[String],
     origin: &Origin,
+    vms: &crate::vms_view::VmsView,
     out: &mut Vec<UiCmd>,
 ) {
     let Some(p) = snap.find(key) else {
@@ -421,7 +422,7 @@ pub fn show(
             if needs_end_card(p, ends) {
                 end_card(ui, p, snap, ends, out);
             }
-            general(ui, p, snap, details, services, growth, origin, out)
+            general(ui, p, snap, details, services, growth, origin, vms, out)
         }
         DetailTab::Threads => threads(
             ui,
@@ -468,6 +469,7 @@ fn general(
     services: &[(Arc<str>, Arc<str>)],
     growth: &anabolic_core::growth::Growth,
     origin: &Origin,
+    vms: &crate::vms_view::VmsView,
     out: &mut Vec<UiCmd>,
 ) {
     let d = details.get(&p.key);
@@ -630,6 +632,7 @@ fn general(
                         }
                     });
                 crate::origin::show(ui, p, snap, origin.cmdlines, origin.services, out);
+                crate::vms_view::process_section(ui, p, snap, vms, out);
 
                 let ui = &mut cols[1];
                 counters(ui, p);
@@ -1002,7 +1005,7 @@ fn threads(
             list.len(),
             sel.threads.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         module_loader(ui, p, modules, "Resolve start addresses and names", out);
     });
@@ -1279,7 +1282,7 @@ fn modules_tab(
             rows.len(),
             report.modules.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         // While filtering, the box says how many there are.
         let count = if view.filtering() {

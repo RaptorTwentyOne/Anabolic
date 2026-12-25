@@ -18,7 +18,9 @@ compile_error!("Anabolic runs on Windows and Linux.");
 
 pub mod actions;
 pub mod activity;
+pub mod audio;
 pub mod autoruns;
+pub mod awake;
 pub mod boot;
 pub mod changes;
 pub mod checkup;
@@ -39,6 +41,7 @@ pub mod driverstore;
 pub mod dump;
 pub mod ending;
 pub mod enrich;
+pub mod evidence;
 pub mod filefacts;
 pub mod foreground;
 pub mod frames;
@@ -74,6 +77,7 @@ pub mod resolver;
 pub mod scan;
 pub mod sensors;
 pub mod services;
+pub mod sessions;
 pub mod signin;
 pub mod sockets;
 pub mod space;
@@ -84,6 +88,8 @@ pub mod timer;
 pub mod topology;
 pub mod update;
 pub mod virustotal;
+pub mod vms;
+pub mod vram;
 pub mod waits;
 pub mod wifi;
 
@@ -99,8 +105,14 @@ pub(crate) mod evtlog;
 #[path = "windows/firewall.rs"]
 pub mod firewall;
 #[cfg(windows)]
+#[path = "windows/hwerrors.rs"]
+pub(crate) mod hwerrors;
+#[cfg(windows)]
 #[path = "windows/ntapi.rs"]
 pub mod ntapi;
+#[cfg(windows)]
+#[path = "windows/ownstack.rs"]
+pub mod ownstack;
 #[cfg(windows)]
 #[path = "windows/reg.rs"]
 pub(crate) mod reg;
@@ -110,6 +122,9 @@ pub mod shellmenu;
 #[cfg(windows)]
 #[path = "windows/winfile.rs"]
 pub mod winfile;
+#[cfg(windows)]
+#[path = "windows/wmi.rs"]
+pub(crate) mod wmi;
 
 // Linux only: reading /proc, the kernel's tracing (perf events, system calls)
 // and netlink interfaces, ELF files, other processes' threads and memory

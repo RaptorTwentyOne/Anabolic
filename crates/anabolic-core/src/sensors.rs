@@ -124,6 +124,19 @@ pub fn cpu_sensor(sensors: &[Sensor]) -> Option<&Sensor> {
     })
 }
 
+/// What the processor draws, watts: its packages together, as its energy
+/// meters tell it. None where there is no meter to read.
+pub fn package_watts(sensors: &[Sensor]) -> Option<f32> {
+    let packages: Vec<f32> = sensors
+        .iter()
+        .filter(|s| {
+            s.kind == SensorKind::Power && &*s.device == CPU && s.label.starts_with("Package")
+        })
+        .map(|s| s.value)
+        .collect();
+    (!packages.is_empty()).then(|| packages.iter().sum())
+}
+
 /// Everything in one list, grouped by device: the processor first, then
 /// the GPUs and disks as their own samplers read them (unless the sensor
 /// chips already listed them), then the rest.

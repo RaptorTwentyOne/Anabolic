@@ -39,7 +39,7 @@ impl EverythingView {
             .name("autoruns".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::autoruns::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.reading = Some(rx);

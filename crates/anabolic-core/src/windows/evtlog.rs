@@ -20,6 +20,8 @@ use crate::util::wide;
 pub(crate) struct Event {
     pub provider: String,
     pub id: u32,
+    /// 1 critical, 2 error, 3 warning, 4 information; 0 when it has none.
+    pub level: u8,
     /// When it was logged, as a FILETIME.
     pub at: i64,
     pub data: Vec<(String, String)>,
@@ -209,9 +211,13 @@ pub(crate) fn parse(xml: &str) -> Option<Event> {
                 .collect()
         })
         .unwrap_or_default();
+    let level = between(xml, "<Level>", "</Level>")
+        .and_then(|l| l.trim().parse().ok())
+        .unwrap_or(0);
     Some(Event {
         provider,
         id,
+        level,
         at,
         data,
         binary,

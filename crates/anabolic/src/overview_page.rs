@@ -71,6 +71,8 @@ pub struct Inputs<'a> {
     pub leaks: &'a [Leak],
     /// RAM or commit nearly full: which, and how full.
     pub memory_alert: Option<(&'static str, f64)>,
+    /// A graphics card whose own memory is full.
+    pub vram_full: Option<&'a anabolic_core::vram::Full>,
     pub elevated: bool,
     pub relaunching: bool,
     pub watched_ports: &'a [crate::settings::PortWatch],
@@ -601,7 +603,7 @@ fn tile_ui(ui: &mut Ui, tile: &Tile<'_>, size: egui::Vec2, out: &mut Vec<UiCmd>)
 }
 
 /// "NVIDIA GeForce RTX 5080" -> "RTX 5080".
-fn short_gpu_name(name: &str) -> String {
+pub(crate) fn short_gpu_name(name: &str) -> String {
     let name = name.replace("(TM)", "").replace("(R)", "");
     let trimmed = ["NVIDIA GeForce ", "NVIDIA ", "AMD ", "Intel "]
         .iter()
@@ -644,6 +646,22 @@ fn attention(input: &Inputs<'_>, apps: &[App]) -> Vec<Item> {
                 )
             }),
             actions: vec![act("Show apps by memory", UiCmd::AppsByMemory(ram))],
+        });
+    }
+    if let Some(full) = input.vram_full {
+        items.push(Item {
+            severe: true,
+            text: format!(
+                "Video memory is full: {} of {} on the {}",
+                fmt::bytes(full.used),
+                fmt::bytes(full.total),
+                crate::vram_alert::card(full)
+            ),
+            detail: Some(crate::vram_alert::told(full, snap.own_pid)),
+            actions: vec![act(
+                "Show the GPU",
+                UiCmd::ShowPerf(PerfView::Gpu(full.gpu)),
+            )],
         });
     }
     let live = || {

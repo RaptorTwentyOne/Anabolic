@@ -171,7 +171,12 @@ pub fn days(changes: &[Change], crashes: Option<&crate::crashes::Crashes>) -> Ve
     }
     if let Some(cr) = crashes {
         let first = changes.last().map_or(i64::MAX, |c| c.at);
-        for c in cr.crashes.iter().filter(|c| c.at >= first) {
+        // A hardware error counts when it is the machine's own: pulling a
+        // USB disk out is not a day's trouble.
+        let counts = |c: &&crate::crashes::Crash| {
+            c.at >= first && c.hardware.is_none_or(|h| h.own == Some(true))
+        };
+        for c in cr.crashes.iter().filter(counts) {
             slot(&mut out, day_of(c.at)).crashes += 1;
         }
     }

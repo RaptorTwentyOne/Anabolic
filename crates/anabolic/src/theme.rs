@@ -144,6 +144,12 @@ pub mod icon {
     pub const SPACE: &str = "\u{EDA2}";
     /// A bug: the Crashes page.
     pub const CRASHES: &str = "\u{EBE8}";
+    /// An arrow to the left: back to the list.
+    pub const BACK: &str = "\u{E72B}";
+    /// A target, to drag onto a window; and a pointer for where the icon
+    /// font is too old to have one (Windows 10's first).
+    pub const TARGET: &str = "\u{F272}";
+    pub const POINTER: &str = "\u{E7C9}";
 }
 
 /// The symbols in egui's own fonts (its emoji and icon fonts), which come

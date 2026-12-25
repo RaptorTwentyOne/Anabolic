@@ -16,14 +16,15 @@ use std::time::Instant;
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     ALLOC_LOG_CONF, CM_CLASS_PROPERTY_INSTALLER, CM_DEVNODE_STATUS_FLAGS, CM_Free_Log_Conf_Handle,
     CM_Free_Res_Des_Handle, CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_NONE,
-    CM_GETIDLIST_FILTER_PRESENT, CM_Get_Class_PropertyW, CM_Get_DevNode_PropertyW,
+    CM_GETIDLIST_FILTER_PRESENT, CM_Get_Child, CM_Get_Class_PropertyW, CM_Get_DevNode_PropertyW,
     CM_Get_DevNode_Status, CM_Get_Device_ID_List_SizeW, CM_Get_Device_ID_ListW,
     CM_Get_First_Log_Conf, CM_Get_Next_Res_Des, CM_Get_Res_Des_Data, CM_Get_Res_Des_Data_Size,
-    CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW, CM_PROB, CM_RESTYPE, CR_SUCCESS, DN_HAS_PROBLEM,
-    DN_NO_SHOW_IN_DM,
+    CM_Get_Sibling, CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW, CM_PROB, CM_RESTYPE, CR_SUCCESS,
+    DN_HAS_PROBLEM, DN_NO_SHOW_IN_DM,
 };
 use windows::Win32::Devices::Properties::{
-    DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_Class, DEVPKEY_Device_ClassGuid,
+    DEVPKEY_Device_Address, DEVPKEY_Device_BusNumber, DEVPKEY_Device_BusReportedDeviceDesc,
+    DEVPKEY_Device_Class, DEVPKEY_Device_ClassGuid, DEVPKEY_Device_CompatibleIds,
     DEVPKEY_Device_DeviceDesc, DEVPKEY_Device_DriverDate, DEVPKEY_Device_DriverInfPath,
     DEVPKEY_Device_DriverProvider, DEVPKEY_Device_DriverVersion, DEVPKEY_Device_FirstInstallDate,
     DEVPKEY_Device_FriendlyName, DEVPKEY_Device_LastArrivalDate, DEVPKEY_Device_LastRemovalDate,
@@ -93,6 +94,91 @@ pub(crate) fn instance_ids(enumerator: Option<&str>) -> Result<Vec<String>, Stri
         }
     }
     Err("the device list kept changing while it was read".into())
+}
+
+/// A PCI device by where it is on its bus, and what is on the far side
+/// of it when it is a bridge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PciPlace {
+    /// As Device Manager names it.
+    pub name: String,
+    /// The devices behind it: the card or drive at the other end of a PCI
+    /// Express port's link, or everything below a switch.
+    pub behind: Vec<String>,
+    /// Whether there is a switch below it: `behind` is then more than one
+    /// card's functions.
+    pub switch: bool,
+}
+
+/// The PCI device at this place on its bus, among the connected ones.
+pub(crate) fn pci_at(bus: u32, device: u32, function: u32) -> Option<PciPlace> {
+    let inst = instance_ids(Some("PCI"))
+        .ok()?
+        .iter()
+        .filter_map(|id| node(id))
+        .find(|&inst| {
+            number(inst, &DEVPKEY_Device_BusNumber) == Some(bus)
+                && number(inst, &DEVPKEY_Device_Address) == Some(device << 16 | function)
+        })?;
+    let mut place = PciPlace {
+        name: shown_name(inst),
+        ..PciPlace::default()
+    };
+    below(inst, 0, &mut place);
+    Some(place)
+}
+
+/// A device's children in the device tree.
+fn children(inst: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut child = 0u32;
+    if unsafe { CM_Get_Child(&mut child, inst, 0) } != CR_SUCCESS {
+        return out;
+    }
+    // A tree that is being rebuilt could loop: no bus has this many.
+    while out.len() < 256 {
+        out.push(child);
+        let mut next = 0u32;
+        if unsafe { CM_Get_Sibling(&mut next, child, 0) } != CR_SUCCESS {
+            break;
+        }
+        child = next;
+    }
+    out
+}
+
+/// Whether a PCI device is of this class ("0604" a bridge, "010802" an
+/// NVMe controller).
+fn pci_class(inst: u32, class: &str) -> bool {
+    let wanted = format!("CC_{class}");
+    list(inst, &DEVPKEY_Device_CompatibleIds)
+        .iter()
+        .any(|id| id.to_uppercase().contains(&wanted))
+}
+
+fn shown_name(inst: u32) -> String {
+    text(inst, &DEVPKEY_Device_FriendlyName)
+        .or_else(|| text(inst, &DEVPKEY_Device_DeviceDesc))
+        .unwrap_or_else(|| "Device".into())
+}
+
+/// The devices below a bridge, through any switch under it.
+fn below(inst: u32, depth: u32, place: &mut PciPlace) {
+    for child in children(inst) {
+        if pci_class(child, "0604") && depth < 6 {
+            place.switch = true;
+            below(child, depth + 1, place);
+        } else if pci_class(child, "010802") {
+            // The controller is "Standard NVM Express Controller"; the
+            // drive hangs off it under its own name.
+            let drive = children(child).first().map(|&d| shown_name(d));
+            place
+                .behind
+                .push(drive.unwrap_or_else(|| shown_name(child)));
+        } else {
+            place.behind.push(shown_name(child));
+        }
+    }
 }
 
 /// A connected device's node, by its instance id.

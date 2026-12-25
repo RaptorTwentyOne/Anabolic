@@ -55,7 +55,14 @@ pub fn checks() -> Vec<Check> {
     let gpus = crate::gpu::adapters();
     out.extend(drawing(&gpus));
     out.extend(monitors(&gpus));
-    out.extend(gpu_trouble());
+    // One reading of the crash records serves both.
+    if let Ok(crashes) = crate::crashes::read() {
+        out.extend(gpu_trouble(&crashes));
+        out.extend(hardware_trouble(
+            &crashes.crashes,
+            crate::sysinfo::now_filetime(),
+        ));
+    }
     out
 }
 
@@ -135,10 +142,9 @@ card.",
 /// The display driver's resets and the GPU's errors over the last week, as
 /// the Crashes page has them (a report Error Reporting logs again and again
 /// counts once, a burst of errors once).
-fn gpu_trouble() -> Option<Check> {
+fn gpu_trouble(crashes: &crate::crashes::Crashes) -> Option<Check> {
     use crate::crashes::CrashKind;
     const DAYS: i64 = 7;
-    let crashes = crate::crashes::read().ok()?;
     let since = crate::sysinfo::now_filetime() - DAYS * 86_400 * 10_000_000;
     let recent = || crashes.crashes.iter().filter(|c| c.at >= since);
     // The display driver's own (Display 4101, no code) and a graphics
@@ -201,6 +207,198 @@ install), and undo any overclock or undervolt to see whether they stop."
                 .into(),
         )),
     )
+}
+
+/// How far back the hardware's errors count.
+const HARDWARE_DAYS: i64 = 30;
+
+/// A hardware error line with what it is about.
+type HardwareLine<'a> = (&'a crate::crashes::Crash, crate::crashes::Hardware);
+
+/// What the hardware reported over the last month, as the Crashes page has
+/// it: the machine's own reports (processor, memory, PCI Express) and its
+/// own drives'. A disk that is not the machine's (a USB one, a mounted
+/// image, one not attached any more) does not count against it.
+fn hardware_trouble(crashes: &[crate::crashes::Crash], now: i64) -> Vec<Check> {
+    use crate::crashes::Part;
+    let since = now - HARDWARE_DAYS * 86_400 * 10_000_000;
+    let (drives, machine): (Vec<HardwareLine>, Vec<HardwareLine>) = crashes
+        .iter()
+        .filter(|c| c.at >= since)
+        .filter_map(|c| Some((c, c.hardware?)))
+        .partition(|(_, h)| matches!(h.part, Part::Disk | Part::FileSystem));
+    vec![machine_errors(&machine), drive_errors(&drives)]
+}
+
+/// "Fast SSD 2TB (disk 1): drive reset ×2, bad block; Volume C:: file
+/// system corrupt": each part with what it had and how many times.
+fn tally(lines: &[HardwareLine]) -> String {
+    const SHOWN: usize = 3;
+    let mut parts: Vec<(&str, Vec<(String, u32)>)> = Vec::new();
+    for (c, h) in lines {
+        let at = match parts.iter().position(|(p, _)| *p == c.program) {
+            Some(at) => at,
+            None => {
+                parts.push((&c.program, Vec::new()));
+                parts.len() - 1
+            }
+        };
+        let cause = h.cause();
+        let causes = &mut parts[at].1;
+        match causes.iter_mut().find(|(known, _)| *known == cause) {
+            Some((_, n)) => *n += c.times(),
+            None => causes.push((cause, c.times())),
+        }
+    }
+    let mut out: Vec<String> = parts
+        .iter()
+        .take(SHOWN)
+        .map(|(part, causes)| {
+            let causes: Vec<String> = causes
+                .iter()
+                .map(|(cause, n)| {
+                    // "Drive reset" inside a sentence; "PCI Express" stays.
+                    let mut letters = cause.chars();
+                    let first = letters.next().unwrap_or(' ');
+                    let acronym = letters.next().is_some_and(char::is_uppercase);
+                    let cause = if acronym {
+                        cause.clone()
+                    } else {
+                        format!("{}{}", first.to_lowercase(), &cause[first.len_utf8()..])
+                    };
+                    match n {
+                        1 => cause,
+                        n => format!("{cause} ×{n}"),
+                    }
+                })
+                .collect();
+            format!("{part}: {}", causes.join(", "))
+        })
+        .collect();
+    if parts.len() > SHOWN {
+        out.push(format!("and {} more", parts.len() - SHOWN));
+    }
+    out.join("; ")
+}
+
+/// The minute a FILETIME falls in, in local time.
+fn minute(at: i64) -> String {
+    crate::sysinfo::local_time(at)
+        .map(|t| t.chars().take(16).collect())
+        .unwrap_or_default()
+}
+
+fn machine_errors(lines: &[HardwareLine]) -> Check {
+    let key = "hardware-errors";
+    let title = "Hardware errors (processor, memory, PCI Express)";
+    let Some(last) = lines.iter().map(|(c, _)| c.at).max() else {
+        return Check::new(
+            key,
+            Area::System,
+            title,
+            Verdict::Good,
+            format!("None in the last {HARDWARE_DAYS} days"),
+            "",
+        );
+    };
+    let now = format!(
+        "{} in the last {HARDWARE_DAYS} days, the last at {}",
+        tally(lines),
+        minute(last)
+    );
+    if lines.iter().any(|(_, h)| !h.corrected) {
+        Check::new(
+            key,
+            Area::System,
+            title,
+            Verdict::Change,
+            now,
+            "An error the hardware cannot correct stops Windows: a blue screen or a sudden \
+restart. An overclock, memory timings (XMP or EXPO), an undervolt or heat are the usual causes; a \
+part that does it at default settings is faulty. The Crashes page lists each one.",
+        )
+        .fix(Fix::Firmware(
+            "Load the default settings (no overclock or undervolt, the memory profile off) and \
+see whether the errors stop; then bring the settings back one at a time."
+                .into(),
+        ))
+    } else {
+        Check::new(
+            key,
+            Area::System,
+            title,
+            Verdict::Consider,
+            now,
+            "Corrected, so nothing was lost; they still show a part working at the edge of what \
+it holds: an overclock or undervolt, memory timings, a card or riser cable not seated well, or a \
+link's power saving. The Crashes page lists each one with the device it came from.",
+        )
+        .fix(Fix::Hand(
+            "For the processor or memory: undo any overclock, undervolt or memory profile and \
+see whether they stop. For a PCI Express link: reseat the card or its riser cable; turning off \
+link power saving (ASPM) is the other thing to try."
+                .into(),
+        ))
+    }
+}
+
+fn drive_errors(lines: &[HardwareLine]) -> Check {
+    let key = "disk-errors";
+    let title = "Disk and file system errors";
+    let (own, other): (Vec<HardwareLine>, Vec<HardwareLine>) = lines
+        .iter()
+        .copied()
+        .partition(|(_, h)| h.own == Some(true));
+    let Some(last) = own.iter().map(|(c, _)| c.at).max() else {
+        let left_out: u32 = other.iter().map(|(c, _)| c.times()).sum();
+        return Check::new(
+            key,
+            Area::Storage,
+            title,
+            Verdict::Good,
+            format!("None on this PC's own drives in the last {HARDWARE_DAYS} days"),
+            match left_out {
+                0 => String::new(),
+                n => format!(
+                    "{n} on removable or virtual disks, or on disks not attached now, are left \
+out: taking one away while it is in use logs errors. The Crashes page lists them."
+                ),
+            },
+        );
+    };
+    let now = format!(
+        "{} in the last {HARDWARE_DAYS} days, the last at {}",
+        tally(&own),
+        minute(last)
+    );
+    if own.iter().any(|(_, h)| !h.corrected) {
+        Check::new(
+            key,
+            Area::Storage,
+            title,
+            Verdict::Change,
+            now,
+            "One of this PC's own drives failed to read or write, or its file system was found \
+damaged. Copy what matters off it first. The Crashes page lists each one.",
+        )
+        .fix(Fix::Hand(
+            "Back the drive up, then check it: its maker's tool reads its health, and chkdsk \
+with /scan checks the file system while the volume stays in use."
+                .into(),
+        ))
+    } else {
+        Check::new(
+            key,
+            Area::Storage,
+            title,
+            Verdict::Consider,
+            now,
+            "The drive answered in the end, after a retry or a reset; whatever read or wrote \
+there waited meanwhile, for seconds: a freeze in a game. Now and then is noise. When it keeps \
+coming, look at the drive's firmware, its cable or slot, its heat, and for an NVMe drive its \
+link's power saving. The Crashes page lists each one.",
+        )
+    }
 }
 
 /// How long `drawing` watches.
@@ -1092,6 +1290,178 @@ off.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_errors_count_when_they_are_the_machines_own() {
+        use crate::crashes::{Crash, CrashKind, Fault, Hardware, Part};
+        const DAY: i64 = 86_400 * 10_000_000;
+        let now = 400 * DAY;
+        let line = |program: &str, days_ago: i64, burst: u32, hardware: Hardware| Crash {
+            at: now - days_ago * DAY,
+            kind: CrashKind::Hardware,
+            program: program.into(),
+            hardware: Some(hardware),
+            burst,
+            ..Crash::default()
+        };
+        let disk = |fault, own, corrected| Hardware {
+            part: Part::Disk,
+            fault,
+            own,
+            corrected,
+        };
+        let whea = |part, fault, corrected| Hardware {
+            part,
+            fault,
+            own: Some(true),
+            corrected,
+        };
+        let checks = |crashes: &[Crash]| {
+            let c = hardware_trouble(crashes, now);
+            assert_eq!(
+                (c[0].key.as_str(), c[1].key.as_str()),
+                ("hardware-errors", "disk-errors")
+            );
+            (c[0].clone(), c[1].clone())
+        };
+
+        // Nothing at all.
+        let (machine, drives) = checks(&[]);
+        assert_eq!(
+            (machine.verdict, drives.verdict),
+            (Verdict::Good, Verdict::Good)
+        );
+        assert_eq!(machine.now, "None in the last 30 days");
+        assert_eq!(
+            drives.now,
+            "None on this PC's own drives in the last 30 days"
+        );
+        assert_eq!(drives.why, "");
+
+        // A mounted image taken away, by the hundred, and an own drive's
+        // reset from two months ago: nothing against the machine.
+        let (_, drives) = checks(&[
+            line(
+                "Disk 5 (not attached now)",
+                3,
+                375,
+                disk(Fault::Paging, None, true),
+            ),
+            line(
+                "Stick (disk 2)",
+                4,
+                0,
+                disk(Fault::BadBlock, Some(false), false),
+            ),
+            line(
+                "Fast SSD 2TB (disk 1)",
+                60,
+                2,
+                disk(Fault::Reset, Some(true), true),
+            ),
+        ]);
+        assert_eq!(drives.verdict, Verdict::Good);
+        assert!(
+            drives.why.starts_with("376 on removable or virtual disks"),
+            "{}",
+            drives.why
+        );
+
+        // Resets of an own drive: worth a look.
+        let (_, drives) = checks(&[
+            line(
+                "Fast SSD 2TB (disk 1)",
+                2,
+                2,
+                disk(Fault::Reset, Some(true), true),
+            ),
+            line(
+                "Fast SSD 2TB (disk 1)",
+                9,
+                0,
+                disk(Fault::Reset, Some(true), true),
+            ),
+            line(
+                "Fast SSD 2TB (disk 1)",
+                9,
+                0,
+                disk(Fault::Retried, Some(true), true),
+            ),
+        ]);
+        assert_eq!(drives.verdict, Verdict::Consider);
+        assert!(
+            drives.now.starts_with(
+                "Fast SSD 2TB (disk 1): drive reset ×3, operation done again in the last 30 \
+                 days, the last at "
+            ),
+            "{}",
+            drives.now
+        );
+
+        // A bad block on one: first of all.
+        let (_, drives) = checks(&[
+            line(
+                "Fast SSD 2TB (disk 1)",
+                2,
+                0,
+                disk(Fault::Reset, Some(true), true),
+            ),
+            line(
+                "Old Disk (disk 0)",
+                1,
+                4,
+                disk(Fault::BadBlock, Some(true), false),
+            ),
+        ]);
+        assert_eq!(drives.verdict, Verdict::Change);
+        assert!(
+            drives.now.starts_with(
+                "Fast SSD 2TB (disk 1): drive reset; Old Disk (disk 0): bad block ×4 in"
+            ),
+            "{}",
+            drives.now
+        );
+        assert!(drives.fix.is_some());
+
+        // The machine's own reports: corrected ones are worth a look, one
+        // it could not correct comes first.
+        let link = line(
+            "PCI Express link to Graphics Card",
+            1,
+            40,
+            whea(Part::PciExpress, Fault::Link, true),
+        );
+        let (machine, drives) = checks(std::slice::from_ref(&link));
+        assert_eq!(
+            (machine.verdict, drives.verdict),
+            (Verdict::Consider, Verdict::Good)
+        );
+        assert!(
+            machine.now.starts_with(
+                "PCI Express link to Graphics Card: PCI Express link error, corrected ×40 in"
+            ),
+            "{}",
+            machine.now
+        );
+        let (machine, _) = checks(&[
+            link,
+            line(
+                "Processor",
+                5,
+                0,
+                whea(Part::Processor, Fault::MachineCheck, false),
+            ),
+        ]);
+        assert_eq!(machine.verdict, Verdict::Change);
+        assert!(
+            machine
+                .now
+                .contains("; Processor: machine check, not corrected in"),
+            "{}",
+            machine.now
+        );
+        assert!(matches!(machine.fix, Some(Fix::Firmware(_))));
+    }
 
     #[test]
     fn finds_programs_drawing_on_the_processors_gpu() {

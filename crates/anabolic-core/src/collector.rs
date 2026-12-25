@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, unbounded};
 
+use crate::audio::AudioTracer;
 use crate::coretrace::CoreTracer;
 use crate::cpu::CpuSampler;
 use crate::disk::DiskSampler;
@@ -81,6 +82,12 @@ pub enum Command {
     TraceLatency(bool),
     /// Publish every connection and listening port (the Network page).
     NetActivity(bool),
+    /// Record a program's session, pause it or end it; frames and DPC
+    /// times are traced for as long as it lasts.
+    Session(crate::sessions::Control),
+    /// A game is in front (or no longer): Anabolic stands back for it,
+    /// as it does while a session is recorded.
+    GiveWay(bool),
     /// Who started this process, and their parents, as far as this session
     /// knows: answered on the channel.
     Ancestry(ProcKey, Sender<Ancestry>),
@@ -256,6 +263,20 @@ struct State {
     frame_trace_error: Option<String>,
     latency_tracer: Option<LatencyTracer>,
     latency_trace_error: Option<String>,
+    /// Sound dropouts: listened for whenever frames are traced.
+    audio_tracer: Option<AudioTracer>,
+    audio_trace_error: Option<String>,
+    /// What was asked for; a recording traces both whatever was.
+    frames_wanted: bool,
+    latency_wanted: bool,
+    /// The recording under way, and what became of the one before.
+    session: Option<crate::sessions::Run>,
+    session_ended: Option<Arc<crate::sessions::Ended>>,
+    /// Asked to stand back for a game, and standing back now.
+    give_way: bool,
+    aside: bool,
+    /// What the stutters listed were spent on, past the recording's end.
+    explained: crate::frames::Explained,
     net_activity: bool,
     /// Address -> the name a program looked up for it.
     dns_names: Arc<HashMap<std::net::IpAddr, Arc<str>>>,
@@ -329,6 +350,15 @@ impl State {
             frame_trace_error: None,
             latency_tracer: None,
             latency_trace_error: None,
+            audio_tracer: None,
+            audio_trace_error: None,
+            frames_wanted: false,
+            latency_wanted: false,
+            session: None,
+            session_ended: None,
+            give_way: false,
+            aside: false,
+            explained: Default::default(),
             net_activity: false,
             dns_names: Arc::default(),
             dns_lookups: Arc::default(),
@@ -409,6 +439,85 @@ impl State {
         }
     }
 
+    /// Frames and DPC times: on while asked for, or while a recording runs.
+    fn apply_traces(&mut self) {
+        let recording = self.session.is_some();
+        self.trace_frames(self.frames_wanted || recording);
+        self.trace_latency(self.latency_wanted || recording);
+        self.trace_audio(self.frames_wanted || recording);
+        if let Some(tracer) = &self.frame_tracer {
+            tracer.record(self.session.as_ref().map(|run| run.target().key.pid));
+        }
+        self.stand();
+    }
+
+    /// Stands back while a game is in front or a session is recorded: the
+    /// process at normal priority and this thread, whose refreshes take
+    /// milliseconds at a time, below the game's. The traces' readers stay
+    /// ahead (see `ThreadPriority::Urgent`). A refresh is then late under
+    /// load rather than in the game's way.
+    fn stand(&mut self) {
+        let aside = self.give_way || self.session.is_some();
+        if aside == self.aside {
+            return;
+        }
+        self.aside = aside;
+        crate::hardening::give_way(aside);
+        set_current_thread_priority(if aside {
+            ThreadPriority::BelowNormal
+        } else {
+            ThreadPriority::AboveNormal
+        });
+    }
+
+    fn session_control(&mut self, control: crate::sessions::Control) {
+        use crate::sessions::{Control, Run};
+        match control {
+            Control::Start { target, dir } => {
+                self.end_session();
+                self.session = Some(Run::start(target, dir));
+            }
+            Control::Pause(paused) => {
+                if let Some(run) = &mut self.session {
+                    run.pause(paused);
+                }
+            }
+            Control::Stop(of) => {
+                if of.is_none_or(|key| {
+                    self.session
+                        .as_ref()
+                        .is_some_and(|run| run.target().key == key)
+                }) {
+                    self.end_session();
+                }
+            }
+        }
+        self.apply_traces();
+    }
+
+    /// Ends the recording under way, keeping its session when it is worth
+    /// one, and notes what became of it.
+    fn end_session(&mut self) {
+        let Some(run) = self.session.take() else {
+            return;
+        };
+        let program = run.target().name.clone();
+        let pid = run.target().key.pid;
+        let started = run.target().started;
+        let (kept, error) = match run.finish() {
+            Ok(entry) => (entry.map(|e| e.id), None),
+            Err(e) => (None, Some(e)),
+        };
+        self.session_ended = Some(Arc::new(crate::sessions::Ended {
+            count: self.session_ended.as_ref().map_or(0, |e| e.count) + 1,
+            program,
+            pid,
+            started,
+            kept,
+            error,
+        }));
+    }
+
     fn trace_frames(&mut self, on: bool) {
         match (on, self.frame_tracer.is_some()) {
             (true, false) if !crate::hardening::may_trace() => {
@@ -422,6 +531,25 @@ impl State {
                 Err(e) => self.frame_trace_error = Some(e),
             },
             (false, true) => self.frame_tracer = None,
+            _ => {}
+        }
+    }
+
+    /// A stutter is often heard as well as seen: the sound that dropped
+    /// out is listened for wherever frames are timed.
+    fn trace_audio(&mut self, on: bool) {
+        match (on, self.audio_tracer.is_some()) {
+            (true, false) if !crate::hardening::may_trace() => {
+                self.audio_trace_error = Some("needs administrator rights".into());
+            }
+            (true, false) => match AudioTracer::start() {
+                Ok(tracer) => {
+                    self.audio_tracer = Some(tracer);
+                    self.audio_trace_error = None;
+                }
+                Err(e) => self.audio_trace_error = Some(e),
+            },
+            (false, true) => self.audio_tracer = None,
             _ => {}
         }
     }
@@ -730,7 +858,13 @@ impl State {
             scheduled = loop {
                 match commands.recv_timeout(next.saturating_duration_since(Instant::now())) {
                     Err(RecvTimeoutError::Timeout) => break true,
-                    Err(RecvTimeoutError::Disconnected) | Ok(Command::Shutdown) => return,
+                    Err(RecvTimeoutError::Disconnected) | Ok(Command::Shutdown) => {
+                        // What was recorded so far is a session all the same.
+                        self.end_session();
+                        self.give_way = false;
+                        self.stand();
+                        return;
+                    }
                     Ok(Command::RefreshNow) => break false,
                     Ok(Command::Select(key)) => {
                         if self.selected != key {
@@ -745,8 +879,19 @@ impl State {
                         }
                     }
                     Ok(Command::TraceDisks(on)) => self.trace_disks(on),
-                    Ok(Command::TraceFrames(on)) => self.trace_frames(on),
-                    Ok(Command::TraceLatency(on)) => self.trace_latency(on),
+                    Ok(Command::TraceFrames(on)) => {
+                        self.frames_wanted = on;
+                        self.apply_traces();
+                    }
+                    Ok(Command::TraceLatency(on)) => {
+                        self.latency_wanted = on;
+                        self.apply_traces();
+                    }
+                    Ok(Command::Session(control)) => self.session_control(control),
+                    Ok(Command::GiveWay(on)) => {
+                        self.give_way = on;
+                        self.stand();
+                    }
                     Ok(Command::NetActivity(on)) => self.net_activity = on,
                     Ok(Command::Ancestry(key, reply)) => {
                         let _ = reply.send(Ancestry {
@@ -823,6 +968,7 @@ impl State {
                 MapEntry::Vacant(v) => {
                     let sid: Option<Arc<[u8]>> = e.user_sid().map(Arc::from);
                     let image = e.image();
+                    let name = process_name(pid, &image);
                     if pid != 0 {
                         // The full information class reports the NT path of the image.
                         let nt_path = image.starts_with('\\').then(|| image.clone());
@@ -830,10 +976,11 @@ impl State {
                             key,
                             sid: sid.clone(),
                             nt_path,
+                            name: name.clone(),
                         });
                     }
                     v.insert(Tracked {
-                        name: process_name(pid, &image),
+                        name,
                         sid,
                         first_seen: if primed { seq } else { 0 },
                         last_seen: seq,
@@ -1081,7 +1228,7 @@ impl State {
             self.thread_owners.retain(|_, (_, seen)| seq - *seen < 30);
         }
         system.frame_trace_error = self.frame_trace_error.clone();
-        if let Some(tracer) = &mut self.frame_tracer {
+        let mut frames = self.frame_tracer.as_mut().map(|tracer| {
             // Sorted by key, so by pid first.
             let name_of = |pid: u32| {
                 let at = processes.partition_point(|p| p.pid < pid);
@@ -1090,12 +1237,44 @@ impl State {
                     .filter(|p| p.pid == pid)
                     .map(|p| p.name.clone())
             };
-            system.frames = Some(Arc::new(tracer.take(name_of)));
-        }
+            tracer.take(name_of)
+        });
         system.latency_trace_error = self.latency_trace_error.clone();
         if let Some(tracer) = &mut self.latency_tracer {
             system.latency = Some(Arc::new(tracer.take()));
         }
+        system.audio_trace_error = self.audio_trace_error.clone();
+        if let Some(tracer) = &mut self.audio_tracer {
+            system.audio = Some(Arc::new(tracer.take(|pid| {
+                let at = processes.partition_point(|p| p.pid < pid);
+                processes
+                    .get(at)
+                    .filter(|p| p.pid == pid)
+                    .map(|p| p.name.clone())
+            })));
+        }
+        // A recording takes this refresh's frames and stutters in, and
+        // writes into the stutters what each was spent on.
+        let mut gone = false;
+        if let Some(run) = &mut self.session {
+            if let Some(frames) = &mut frames {
+                run.observe(frames, &system, &processes, seq, secs as f32);
+            }
+            gone = run.over();
+            if !gone {
+                system.session = Some(Arc::new(run.live()));
+            }
+        }
+        if gone {
+            self.end_session();
+            self.apply_traces();
+        }
+        system.session_ended = self.session_ended.clone();
+        match &mut frames {
+            Some(frames) => self.explained.apply(&mut frames.stutters),
+            None => self.explained.clear(),
+        }
+        system.frames = frames.map(Arc::new);
         self.lineage.observe(
             &processes,
             std::mem::take(&mut traffic.starts),

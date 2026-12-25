@@ -85,7 +85,7 @@ impl Compare {
                     .unwrap_or_default();
                 kept.retain(|(at, _, _)| *at != scanned_at);
                 let _ = tx.send(kept);
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         self.listing = Some(rx);
     }
@@ -100,7 +100,7 @@ impl Compare {
                 drop(tree);
                 let diff = outline::load(&file).map(|then| outline::compare(&then, &now));
                 let _ = tx.send(diff);
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         self.working = Some(rx);
         self.diff = None;

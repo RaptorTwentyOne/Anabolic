@@ -34,7 +34,7 @@ impl DriverStoreView {
             .name("driver-store".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::driverstore::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             })
             .is_ok()
         {

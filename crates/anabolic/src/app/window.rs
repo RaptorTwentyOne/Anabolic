@@ -41,6 +41,41 @@ pub(super) fn handle(_frame: &eframe::Frame) -> isize {
     0
 }
 
+/// What a search found, in a line.
+fn find_summary(report: &FindReport) -> String {
+    let took = fmt::millis(report.took);
+    match &report.users {
+        Some(users) if users.is_empty() => format!(
+            "Windows names no program that has “{}” open or loaded  ·  {took}",
+            report.query
+        ),
+        Some(users) => {
+            let (programs, they) = if users.len() == 1 {
+                ("1 program has".to_string(), "it was")
+            } else {
+                (format!("{} programs have", users.len()), "they were")
+            };
+            let left = match report.skipped.len() {
+                0 => String::new(),
+                n => format!("  ·  {n} left alone"),
+            };
+            format!(
+                "{programs} “{}” open or loaded, Windows says: only {they} looked into  ·  {} named handles read  ·  {took}{left}",
+                report.query,
+                fmt::count(report.handles as u64),
+            )
+        }
+        None => format!(
+            "{} matches for “{}”  ·  {} processes, {} named handles searched  ·  {took}  ·  {} skipped",
+            report.matches.len(),
+            report.query,
+            report.processes,
+            fmt::count(report.handles as u64),
+            report.skipped.len()
+        ),
+    }
+}
+
 impl App {
     /// The notification area icon: there while it is wanted, its clicks,
     /// its tooltip, and what a closed window should not keep running.
@@ -101,6 +136,22 @@ impl App {
         if present || !self.hidden {
             self.alert_seen = alert.is_some();
         }
+        // A graphics card's memory filling up while nobody looks: said
+        // once, like the memory alert.
+        let vram = self
+            .vram
+            .shown(Instant::now())
+            .map(|full| crate::vram_alert::told(full, self.snapshot.own_pid));
+        if self.hidden
+            && present
+            && !self.vram.told
+            && let Some(text) = &vram
+        {
+            tray.notify("Video memory full", text, true);
+        }
+        if (present || !self.hidden) && vram.is_some() {
+            self.vram.told = true;
+        }
         tray.cpu(
             self.settings
                 .tray_cpu
@@ -126,7 +177,7 @@ impl App {
                 crate::tray::TrayEvent::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
+                    crate::repaint(ctx);
                 }
             }
         }
@@ -228,6 +279,11 @@ impl App {
                 self.settings.tab = Tab::Crashes;
                 self.crashes.changes = changes;
             }
+            #[cfg(windows)]
+            Go::Sessions => {
+                self.settings.tab = Tab::Stutters;
+                self.stutters.showing = crate::stutters_page::Showing::Sessions;
+            }
             Go::Devices(show) => {
                 use crate::devices_view::Which;
                 self.settings.tab = Tab::Performance;
@@ -250,11 +306,24 @@ impl App {
             Go::RunTask => out.push(UiCmd::RunTask),
             Go::FindHandle => out.push(UiCmd::OpenFind),
             Go::CopyReport => out.push(UiCmd::CopyReport),
+            Go::ReportProblem => self.report_problem(),
             Go::Shortcuts => self.help_open = true,
         }
     }
 
     pub(super) fn find_window(&mut self, ctx: &egui::Context, out: &mut Vec<UiCmd>) {
+        /// What a search does to other programs.
+        #[cfg(windows)]
+        const FIND_NOTE: &str = "The full path of a file is asked of Windows itself, which names the programs that have it open or loaded: only they are \
+             looked into. Any other search duplicates handles out of every program to read their names, and protected programs (security \
+             software, a game with anti-cheat) may object to that: list them under Skip. Anti-cheat programs Anabolic knows are always left alone.";
+        #[cfg(not(windows))]
+        const FIND_NOTE: &str = "Searching duplicates handles out of every process to read their names. Protected programs \
+             (anti-cheat, security software) may object; list them under Skip.";
+        const SKIP_HINT: &str = "The programs a search leaves alone, by name, with commas between. Kept from one run to the next, and a search \
+             that Explorer's menu starts leaves them alone as well.";
+        const IN_USE_HINT: &str = "Windows names this program as one that has the file open or loaded. No handle to it was read there: the file is \
+             loaded or mapped rather than held open (a library, a program that runs), or the program was not looked into.";
         if !self.find.open {
             return;
         }
@@ -266,48 +335,56 @@ impl App {
             .default_size([1000.0, 520.0])
             .show(ctx, |ui| {
                 let find = &mut self.find;
+                let skip = &mut self.settings.find_skip;
                 ui.horizontal(|ui| {
                     ui.label("Name contains");
-                    let query = widgets::clearable(ui, &mut find.query, |t| TextEdit::singleline(t).hint_text("file, key or object name").desired_width(340.0));
+                    let query = widgets::clearable(ui, &mut find.query, |t| {
+                        TextEdit::singleline(t)
+                            .hint_text("file, key or object name")
+                            .desired_width(340.0)
+                    });
                     if std::mem::take(&mut find.focus) {
                         query.request_focus();
                     }
-                    ui.label("Skip");
-                    widgets::clearable(ui, &mut find.exclude, |t| TextEdit::singleline(t).hint_text("e.g. game.exe, avp.exe").desired_width(260.0));
+                    ui.label("Skip").on_hover_text(SKIP_HINT);
+                    widgets::clearable(ui, skip, |t| {
+                        TextEdit::singleline(t)
+                            .hint_text("e.g. game.exe, avp.exe")
+                            .desired_width(260.0)
+                    });
                     let go = query.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     if find.pending {
                         ui.spinner();
-                    } else if (ui.add_enabled(!find.query.trim().is_empty(), egui::Button::new("Search")).clicked() || go)
+                    } else if (ui
+                        .add_enabled(!find.query.trim().is_empty(), egui::Button::new("Search"))
+                        .clicked()
+                        || go)
                         && !find.query.trim().is_empty()
                     {
-                        let exclude = find.exclude.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                        out.push(UiCmd::FindHandles { query: find.query.trim().to_string(), exclude });
+                        out.push(UiCmd::FindHandles {
+                            query: find.query.trim().to_string(),
+                        });
                     }
                 });
-                ui.label(
-                    RichText::new(
-                        "Searching duplicates handles out of every process to read their names. Protected programs \
-                         (anti-cheat, security software) may object; list them under Skip.",
-                    )
-                    .small()
-                    .color(theme::TEXT_WEAK),
-                );
+                ui.label(RichText::new(FIND_NOTE).small().color(theme::TEXT_WEAK));
                 let Some(report) = &find.report else { return };
-                let skipped: Vec<String> = report.skipped.iter().map(|(n, pid, why)| format!("{n} ({pid}): {why}")).collect();
-                ui.label(
-                    RichText::new(format!(
-                        "{} matches for “{}”  ·  {} processes, {} named handles searched  ·  {}  ·  {} skipped",
-                        report.matches.len(),
-                        report.query,
-                        report.processes,
-                        fmt::count(report.handles as u64),
-                        fmt::millis(report.took),
-                        report.skipped.len()
-                    ))
-                    .small(),
-                )
-                .on_hover_text(skipped.join("\n"));
+                let skipped: Vec<String> = report
+                    .skipped
+                    .iter()
+                    .map(|(n, pid, why)| format!("{n} ({pid}): {why}"))
+                    .collect();
+                let summary = ui.label(RichText::new(find_summary(report)).small());
+                if !skipped.is_empty() {
+                    summary.on_hover_text(skipped.join("\n"));
+                }
                 let matches = &report.matches;
+                // The programs the system names that no handle was read in.
+                let others: Vec<_> = report
+                    .users
+                    .iter()
+                    .flatten()
+                    .filter(|user| !matches.iter().any(|m| m.pid == user.0))
+                    .collect();
                 const TITLES: [&str; 5] = ["Process", "PID", "Type", "Handle", "Name"];
                 const COLUMNS: [crate::table::Spec; 5] = [
                     crate::table::Spec::new(170.0).clip(),
@@ -316,66 +393,110 @@ impl App {
                     crate::table::Spec::new(80.0),
                     crate::table::Spec::new(300.0).clip(),
                 ];
-                crate::table::Columns::load(ui.ctx(), "find-results", &COLUMNS).show(ui, |table, columns| {
-                    table
-                    .striped(true)
-                    .resizable(true)
-                    .sense(egui::Sense::click())
-                    .auto_shrink([false, false])
-                    .cell_layout(Layout::left_to_right(Align::Center))
-                    .header(22.0, |mut h| {
-                        columns.titles(&mut h, |ui, c| widgets::column_header(ui, TITLES[c], false));
-                    })
-                    .body(|body| {
-                        columns.keep(body.widths());
-                        body.rows(18.0, matches.len(), |mut row| {
-                            let m = &matches[row.index()];
-                            let key = snapshot.processes.iter().find(|p| p.pid == m.pid && p.state != ProcState::Exited).map(|p| p.key);
-                            for &c in columns.order() {
-                                row.col(|ui| match c {
-                                    0 => {
-                                        ui.add(egui::Label::new(&*m.process).truncate());
-                                    }
-                                    1 => {
-                                        ui.label(RichText::new(m.pid.to_string()).color(theme::TEXT_WEAK));
-                                    }
-                                    2 => {
-                                        ui.label(&*m.type_name);
-                                    }
-                                    3 => {
-                                        ui.label(RichText::new(format!("0x{:X}", m.handle)).monospace().color(theme::TEXT_WEAK));
-                                    }
-                                    _ => {
-                                        ui.add(egui::Label::new(&m.name).truncate());
-                                    }
+                crate::table::Columns::load(ui.ctx(), "find-results", &COLUMNS).show(
+                    ui,
+                    |table, columns| {
+                        table
+                            .striped(true)
+                            .resizable(true)
+                            .sense(egui::Sense::click())
+                            .auto_shrink([false, false])
+                            .cell_layout(Layout::left_to_right(Align::Center))
+                            .header(22.0, |mut h| {
+                                columns.titles(&mut h, |ui, c| {
+                                    widgets::column_header(ui, TITLES[c], false)
                                 });
-                            }
-                            let response = row.response();
-                            if response.double_clicked()
-                                && let Some(key) = key
-                            {
-                                out.push(UiCmd::GoTo(key));
-                            }
-                            response.context_menu(|ui| {
-                                if let Some(key) = key
-                                    && ui.button("Show process").clicked()
-                                {
-                                    out.push(UiCmd::GoTo(key));
-                                    ui.close();
-                                }
-                                if ui.button("Copy name").clicked() {
-                                    out.push(UiCmd::Copy(m.name.clone()));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(RichText::new("Close handle…").color(theme::BAD)).clicked() {
-                                    out.push(UiCmd::ConfirmCloseHandle(m.clone()));
-                                    ui.close();
-                                }
-                            });
-                        });
-                    })
-                });
+                            })
+                            .body(|body| {
+                                columns.keep(body.widths());
+                                body.rows(18.0, matches.len() + others.len(), |mut row| {
+                                    let index = row.index();
+                                    let m = matches.get(index);
+                                    let (pid, process): (u32, &str) = match m {
+                                        Some(m) => (m.pid, &m.process),
+                                        None => {
+                                            let other = others[index - matches.len()];
+                                            (other.0, &other.1)
+                                        }
+                                    };
+                                    let name = m.map_or(report.query.as_str(), |m| m.name.as_str());
+                                    let key = snapshot
+                                        .processes
+                                        .iter()
+                                        .find(|p| p.pid == pid && p.state != ProcState::Exited)
+                                        .map(|p| p.key);
+                                    for &c in columns.order() {
+                                        row.col(|ui| match c {
+                                            0 => {
+                                                ui.add(egui::Label::new(process).truncate());
+                                            }
+                                            1 => {
+                                                ui.label(
+                                                    RichText::new(pid.to_string())
+                                                        .color(theme::TEXT_WEAK),
+                                                );
+                                            }
+                                            2 => match m {
+                                                Some(m) => {
+                                                    ui.label(&*m.type_name);
+                                                }
+                                                None => {
+                                                    ui.label(
+                                                        RichText::new("In use")
+                                                            .color(theme::TEXT_WEAK),
+                                                    )
+                                                    .on_hover_text(IN_USE_HINT);
+                                                }
+                                            },
+                                            3 => {
+                                                if let Some(m) = m {
+                                                    ui.label(
+                                                        RichText::new(format!("0x{:X}", m.handle))
+                                                            .monospace()
+                                                            .color(theme::TEXT_WEAK),
+                                                    );
+                                                }
+                                            }
+                                            _ => {
+                                                ui.add(egui::Label::new(name).truncate());
+                                            }
+                                        });
+                                    }
+                                    let response = row.response();
+                                    if response.double_clicked()
+                                        && let Some(key) = key
+                                    {
+                                        out.push(UiCmd::GoTo(key));
+                                    }
+                                    response.context_menu(|ui| {
+                                        if let Some(key) = key
+                                            && ui.button("Show process").clicked()
+                                        {
+                                            out.push(UiCmd::GoTo(key));
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy name").clicked() {
+                                            out.push(UiCmd::Copy(name.to_string()));
+                                            ui.close();
+                                        }
+                                        if let Some(m) = m {
+                                            ui.separator();
+                                            if ui
+                                                .button(
+                                                    RichText::new("Close handle…")
+                                                        .color(theme::BAD),
+                                                )
+                                                .clicked()
+                                            {
+                                                out.push(UiCmd::ConfirmCloseHandle(m.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                });
+                            })
+                    },
+                );
             });
         self.find.open = open;
     }

@@ -65,6 +65,8 @@ pub fn window() -> Option<egui::Context> {
 /// Wakes the window, or the loop while there is none.
 pub fn repaint() {
     match window() {
+        // `crate::repaint`'s own way to the window.
+        #[allow(clippy::disallowed_methods)]
         Some(ctx) => ctx.request_repaint(),
         None => call(false),
     }

@@ -1,0 +1,7 @@
+# A request to paint made on egui's context directly leaves no time behind:
+# stalls.log would measure the frame it causes from whatever came before, and
+# on Linux it can reach a window that has closed since.
+disallowed-methods = [
+    { path = "egui::Context::request_repaint", reason = "use crate::repaint, which notes when the UI was asked" },
+    { path = "egui::Context::request_repaint_of", reason = "use crate::repaint, which notes when the UI was asked" },
+]

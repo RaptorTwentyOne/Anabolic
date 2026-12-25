@@ -270,7 +270,7 @@ impl Deleter {
                 let exts = tree.by_extension();
                 let clean = space::clean::suggest(&tree);
                 let _ = tx.send((version, exts, clean));
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         self.recount = Some(rx);
     }
@@ -299,7 +299,7 @@ impl Deleter {
                     .map(|(n, _)| *n)
                     .collect();
                 let _ = tx.send((gone, done.err()));
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if let Err(e) = spawned {
             self.notice = Some((format!("Could not start deleting: {e}"), true));

@@ -64,7 +64,7 @@ impl Dupes {
                 let files = dupes::candidates(&tree, min);
                 drop(tree);
                 let _ = tx.send(dupes::find(files, &p));
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         match spawned {
             Ok(_) => {

@@ -248,6 +248,21 @@ fn cpu_features() -> Vec<&'static str> {
     out
 }
 
+/// The processor's name as it gives it itself; empty when it gives none.
+pub fn cpu_brand() -> String {
+    if cpuid(0x8000_0000, 0)[0] < 0x8000_0004 {
+        return String::new();
+    }
+    let brand: Vec<u8> = (0x8000_0002..=0x8000_0004u32)
+        .flat_map(|leaf| cpuid(leaf, 0))
+        .flat_map(|r| r.to_le_bytes())
+        .collect();
+    String::from_utf8_lossy(&brand)
+        .trim_matches(char::from(0))
+        .trim()
+        .to_string()
+}
+
 pub fn hardware_info() -> HardwareInfo {
     let topology = topology();
     let mut cpu = CpuInfo::default();
@@ -272,16 +287,7 @@ pub fn hardware_info() -> HardwareInfo {
         cpu.stepping = eax & 0xF;
         cpu.hypervisor_present = ecx & (1 << 31) != 0;
     }
-    if cpuid(0x8000_0000, 0)[0] >= 0x8000_0004 {
-        let brand: Vec<u8> = (0x8000_0002..=0x8000_0004u32)
-            .flat_map(|leaf| cpuid(leaf, 0))
-            .flat_map(|r| r.to_le_bytes())
-            .collect();
-        cpu.brand = String::from_utf8_lossy(&brand)
-            .trim_matches(char::from(0))
-            .trim()
-            .to_string();
-    }
+    cpu.brand = cpu_brand();
     cpu.features = cpu_features();
     cpu.virtualization_enabled = imp::virtualization_enabled();
     cpu.microcode = imp::microcode();

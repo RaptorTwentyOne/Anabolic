@@ -78,8 +78,7 @@ impl UpdateState {
         let cargo = exe.as_deref().and_then(anabolic_core::update::from_cargo);
         let (updater, events) = match exe.filter(|_| cargo.is_none()) {
             Some(exe) => {
-                let (updater, events) =
-                    Updater::start(current, exe, move || crate::stalls::wake(&ctx));
+                let (updater, events) = Updater::start(current, exe, move || crate::repaint(&ctx));
                 (Some(updater), events)
             }
             None => (None, crossbeam_channel::never()),
@@ -229,7 +228,7 @@ impl App {
                     // the new copy waits for this one to end.
                     self.quitting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
+                    crate::repaint(ctx);
                 }
                 Event::RestartFailed(e) => {
                     u.restarting = false;

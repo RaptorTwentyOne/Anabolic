@@ -53,7 +53,7 @@ impl CheckupView {
             .name("checkup".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::checkup::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.reading = Some(rx);

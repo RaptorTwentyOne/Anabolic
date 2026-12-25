@@ -64,7 +64,7 @@ const CALM_FOR: Duration = Duration::from_secs(10);
 const LOG: usize = 40;
 
 /// Parts of the names of anti-cheat programs: left alone entirely.
-const ANTI_CHEAT: [&str; 18] = [
+const ANTI_CHEAT: [&str; 19] = [
     "anticheat",
     "anti-cheat",
     "easyanticheat",
@@ -77,6 +77,8 @@ const ANTI_CHEAT: [&str; 18] = [
     "xigncode",
     "xhunter",
     "xcorona",
+    // XIGNCODE3's own programs carry this ending (xxd-0.xem).
+    ".xem",
     "gamemon",
     "gameguard",
     "nprotect",
@@ -84,6 +86,12 @@ const ANTI_CHEAT: [&str; 18] = [
     "sguard",
     "ricochet",
 ];
+
+/// The parts of names that tell anti-cheat programs, for what leaves them
+/// alone by name (a search through every program's handles).
+pub fn anti_cheat() -> Vec<String> {
+    ANTI_CHEAT.iter().map(|part| part.to_string()).collect()
+}
 
 pub fn untouchable(name: &str) -> bool {
     let name = name.to_lowercase();
@@ -146,11 +154,11 @@ impl GameMode {
         self.restrained.values().filter(|r| r.confirmed).count()
     }
 
-    /// The game in front, if any: a window that fills its monitor, or a
-    /// program a rule calls a game.
-    /// A game is in front now, by the same test game mode uses.
-    pub fn in_front(snap: &Snapshot, rules: &[Rule]) -> bool {
-        Self::detect(snap, anabolic_core::foreground::front(), rules).is_some()
+    /// The game in front now, if any: a window that fills its monitor, or
+    /// a program a rule calls a game. The same test game mode uses.
+    pub fn game_in_front(snap: &Snapshot, rules: &[Rule]) -> Option<(ProcKey, Arc<str>)> {
+        Self::detect(snap, anabolic_core::foreground::front(), rules)
+            .map(|p| (p.key, p.name.clone()))
     }
 
     fn detect<'a>(
@@ -734,6 +742,7 @@ mod tests {
         assert!(untouchable(&AUDIO.to_uppercase()));
         assert!(untouchable("EasyAntiCheat_EOS.exe"));
         assert!(untouchable("BEService.exe"));
+        assert!(untouchable("xxd-0.xem"));
         assert!(!untouchable("chrome.exe"));
         assert!(!untouchable("avp.exe"));
     }

@@ -106,8 +106,10 @@
                            Condition="NOT ANABOLIC_UPDATE AND NOT UPGRADINGPRODUCTCODE" />
 
     <!-- Every user's "Start when I sign in" task goes with Anabolic (see
-         anabolic_core::signin), so none is left starting a file that is
-         gone; not when a newer release replaces this one. -->
+         anabolic_core::signin), and so do its entries in Explorer's menu
+         of whoever is signed in (anabolic_core::shellmenu), so none is
+         left starting a file that is gone; not when a newer release
+         replaces this one. -->
     <SetProperty Id="ForgetSignIn" Value="&quot;[INSTALLFOLDER]anabolic.exe&quot; --forget-sign-in"
                  Before="ForgetSignIn" Sequence="execute" />
     <CustomAction Id="ForgetSignIn" BinaryRef="Wix4UtilCA_X64" DllEntry="WixQuietExec"

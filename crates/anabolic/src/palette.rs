@@ -25,13 +25,19 @@ pub enum Go {
     Perf(PerfView),
     Network(NetTab),
     Startup(StartupShow),
-    Crashes { changes: bool },
+    Crashes {
+        changes: bool,
+    },
+    /// The game sessions kept, on the Stutters page.
+    #[cfg(windows)]
+    Sessions,
     Devices(DevicesShow),
     Process(ProcKey),
     Service(Arc<str>),
     RunTask,
     FindHandle,
     CopyReport,
+    ReportProblem,
     Shortcuts,
 }
 
@@ -135,8 +141,8 @@ fn places(snap: &Snapshot) -> Vec<Entry> {
         ),
         place(
             "Performance › Memory",
-            "The memory lists, and Give memory back",
-            "ram rammap standby list purge clean empty working sets modified commit",
+            "The memory lists, what is in vmmem, and Give memory back",
+            "ram rammap standby list purge clean empty working sets modified commit vmmem vmmemwsl wsl hyper-v virtual machines docker containers",
             Perf(PerfView::Memory),
         ),
         place(
@@ -183,7 +189,7 @@ fn places(snap: &Snapshot) -> Vec<Entry> {
         out.push(place(
             &format!("Performance › GPU {i}"),
             gpu.name.trim(),
-            "graphics card video vram gpu-z nvidia amd intel",
+            "graphics card video vram gpu-z nvidia amd intel video memory full would a game fit",
             Perf(PerfView::Gpu(i)),
         ));
     }
@@ -215,6 +221,24 @@ fn places(snap: &Snapshot) -> Vec<Entry> {
     ]);
     #[cfg(windows)]
     out.extend([
+        place(
+            "Stutters › Sessions",
+            "A game's play from start to end, each stutter with what it was spent on",
+            "record session game recording capframex frame time log benchmark compare why did it stutter cause picture card share png energy watt hours",
+            Go::Sessions,
+        ),
+        place(
+            "Performance › Sleep",
+            "Who keeps this PC awake, what may wake it and what woke it",
+            "sleep awake insomnia will not sleep powercfg requests wake timers lastwake wake armed standby hibernate screen stays on wakes up at night",
+            Perf(PerfView::Sleep),
+        ),
+        place(
+            "Performance › Virtual machines",
+            "What runs in WSL 2 and in Docker, and what it takes",
+            "wsl wsl2 linux distribution ubuntu docker container containers compose vmmem vmmemwsl hyper-v virtual machine ext4.vhdx vhdx disk image size docker stats docker system df prune build cache images volumes linux processes ps top why is wsl still running",
+            Perf(PerfView::Vms),
+        ),
         place(
             "Performance › Devices › Interrupts",
             "How each device interrupts, MSI or line-based",
@@ -258,14 +282,14 @@ fn places(snap: &Snapshot) -> Vec<Entry> {
         ),
         place(
             "Stutters",
-            "Frame times, DPC/ISR time per driver, the timer",
-            "latencymon dpc isr frame time fps 1% lows presentmon timer resolution kernel dump windbg lag",
+            "Frame times, sound dropouts, DPC/ISR time per driver, the timer",
+            "latencymon dpc isr frame time fps 1% lows presentmon timer resolution kernel dump windbg lag sound audio crackle crackling pops dropout glitch",
             Page(Tab::Stutters),
         ),
         place(
             "Crashes",
-            "What crashed, hung or was reset, and blue screens",
-            "crash reports wer event viewer hang bluescreenview whocrashed bsod blue screen stop error minidump",
+            "What crashed, hung or was reset, blue screens, hardware errors",
+            "crash reports wer event viewer hang bluescreenview whocrashed bsod blue screen stop error minidump whea machine check corrected disk bad block",
             Go::Crashes { changes: false },
         ),
         place(
@@ -321,6 +345,13 @@ fn places(snap: &Snapshot) -> Vec<Entry> {
         Entry::new(Kind::Action, "Run new task", "Ctrl+N", "run program open admin command", Go::RunTask),
         Entry::new(Kind::Action, "Find handle", "Ctrl+H: who has this file open", "who is using this file locked lockhunter handle", Go::FindHandle),
         Entry::new(Kind::Action, "Copy a report of this PC", "For a forum post: no names or serials", "speccy system info specs report clipboard", Go::CopyReport),
+        Entry::new(
+            Kind::Action,
+            crate::feedback::REPORT,
+            "The bug form on GitHub, with this version filled in",
+            "bug issue feedback github something is wrong broken contact developer",
+            Go::ReportProblem,
+        ),
         Entry::new(Kind::Action, "Keyboard shortcuts", "F1: every shortcut and what the colours mean", "keys help colours colors", Go::Shortcuts),
     ]);
     out
@@ -580,12 +611,22 @@ mod tests {
         ));
         assert_eq!(titles(&entries, "autoruns")[0], "Startup › Everything");
         assert_eq!(titles(&entries, "latencymon")[0], "Stutters");
+        #[cfg(windows)]
+        assert_eq!(titles(&entries, "capframex")[0], "Stutters › Sessions");
         assert_eq!(titles(&entries, "wifi")[0], "Network › Wi-Fi");
         assert_eq!(
             titles(&entries, "what changed")[0],
             "Crashes › What changed"
         );
         assert_eq!(titles(&entries, "bsod")[0], "Crashes");
+        assert_eq!(titles(&entries, "whea")[0], "Crashes");
+        assert_eq!(titles(&entries, "audio crackle")[0], "Stutters");
+        assert_eq!(titles(&entries, "vmmem")[0], "Performance › Memory");
+        #[cfg(windows)]
+        for words in ["powercfg", "awake", "wake timers", "will not sleep"] {
+            assert_eq!(titles(&entries, words)[0], "Performance › Sleep", "{words}");
+        }
+        assert_eq!(titles(&entries, "wsl")[0], "Performance › Memory");
         assert_eq!(titles(&entries, "chrome")[0], "chrome.exe");
         // A word a page is known by comes before the inside of a name.
         assert_eq!(titles(&entries, "ping")[0], "Network › Quality");

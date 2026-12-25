@@ -51,7 +51,7 @@ unsafe extern "system" fn window_proc(
         WM_ENDSESSION if wparam.0 != 0 => {
             ENDING.store(true, Ordering::Relaxed);
             if let Some(ctx) = CTX.get() {
-                ctx.request_repaint();
+                crate::repaint(ctx);
             }
             // Once this returns Windows may end the process at any moment:
             // give the quit a few seconds to save first.

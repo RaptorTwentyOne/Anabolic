@@ -192,7 +192,7 @@ impl LatencyTracer {
         let mut local = Batch::default();
         let mut pending = 0u32;
         let mut handed = 0i64;
-        session.consume(move |record| {
+        session.consume_urgently(move |record| {
             let header = &record.EventHeader;
             if header.ProviderId != PerfInfoGuid {
                 return;

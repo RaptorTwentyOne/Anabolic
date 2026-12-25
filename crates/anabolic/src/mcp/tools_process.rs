@@ -264,7 +264,8 @@ impl AnabolicMcp {
         };
         let key = p.key;
         let sid = p.user_sid.clone();
-        let details = blocking(move || anabolic_core::enrich::details_of(key, sid)).await;
+        let name = p.name.clone();
+        let details = blocking(move || anabolic_core::enrich::details_of(key, sid, &name)).await;
         let (reply, answer) = crossbeam_channel::bounded(1);
         let _ = self
             .shared
@@ -321,6 +322,9 @@ impl AnabolicMcp {
         out["critical_to_windows"] = json!(details.critical);
         if let Some(e) = &details.open_error {
             out["could_not_read"] = json!(e);
+        }
+        if let Some(machine) = super::tools_system::virtual_machine_of(&p, &snap).await {
+            out["virtual_machine"] = machine;
         }
         out["started_by"] = json!(
             ancestry
@@ -486,7 +490,9 @@ mod text {
                        elevation and integrity; who started it and their parents (named even \
                        after they exited) and how it was most likely started; the processes it \
                        started; the services it hosts; its connections and listening ports; and \
-                       whether its handles, memory or threads keep growing. Nothing is injected; \
+                       whether its handles, memory or threads keep growing. For a virtual \
+                       machine's process (vmmem, vmmemWSL, vmwp.exe) also which machine it is and \
+                       what is in it (get_virtual_machines lists them all). Nothing is injected; \
                        the process is only queried for its file and command line.";
     #[cfg(target_os = "linux")]
     pub const PROCESS: &str = "One process in full: every counter (CPU, memory in detail, I/O, disk, network, open \

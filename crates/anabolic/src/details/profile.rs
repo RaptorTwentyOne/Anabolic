@@ -62,7 +62,7 @@ impl ProfileView {
                     flag.load(Ordering::Relaxed)
                 });
                 let _ = tx.send(result);
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         match spawned {
             Ok(_) => {

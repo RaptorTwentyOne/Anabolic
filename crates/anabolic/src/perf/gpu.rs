@@ -6,8 +6,6 @@
 //! A GPU: its engines, who holds its memory and what had to be kept out of
 //! it, its clocks and power, and what holds its clock back.
 
-use std::collections::HashMap;
-
 use anabolic_core::gpu::{AdapterGpuStats, ProcAdapter};
 use anabolic_core::history::GpuHistory;
 use anabolic_core::sensors::SensorKind;
@@ -180,23 +178,9 @@ fn memory(ui: &mut Ui, snap: &Snapshot, g: &AdapterGpuStats, gh: &GpuHistory, in
     ui.add_space(6.0);
 
     // Who holds it, by program (a browser's processes together).
-    let mut by: HashMap<String, (Arc<str>, u64)> = HashMap::new();
-    for p in snap
-        .processes
-        .iter()
-        .filter(|p| p.state != ProcState::Exited)
-    {
-        if let Some(a) = on_gpu(snap, p, index)
-            && a.dedicated > 0
-        {
-            let e = by
-                .entry(p.name.to_lowercase())
-                .or_insert_with(|| (p.name.clone(), 0));
-            e.1 += a.dedicated;
-        }
-    }
-    let mut programs: Vec<(Arc<str>, u64)> = by.into_values().collect();
-    programs.sort_by_key(|p| std::cmp::Reverse(p.1));
+    let holders = anabolic_core::vram::holders(snap, index);
+    let programs: Vec<(Arc<str>, u64)> =
+        holders.iter().map(|h| (h.name.clone(), h.bytes)).collect();
     let held: u64 = programs.iter().map(|p| p.1).sum();
     let others: u64 = programs.iter().skip(PROGRAMS).map(|p| p.1).sum();
     // The rest of what is in use: the driver's own, and what no process'
@@ -257,19 +241,16 @@ fn memory(ui: &mut Ui, snap: &Snapshot, g: &AdapterGpuStats, gh: &GpuHistory, in
         }
     });
 
+    if !g.integrated && g.dedicated_total > 0 {
+        ui.add_space(6.0);
+        would_fit(ui, snap, g, &holders, index);
+    }
+
     if g.spilled > 0 {
-        let mut spilling: Vec<(&str, u64)> = snap
-            .processes
-            .iter()
-            .filter(|p| p.state != ProcState::Exited)
-            .filter_map(|p| Some((&*p.name, on_gpu(snap, p, index)?.spilled)))
-            .filter(|(_, b)| *b > 0)
-            .collect();
-        spilling.sort_by_key(|s| std::cmp::Reverse(s.1));
-        let who = spilling
+        let who = anabolic_core::vram::short(snap, index)
             .iter()
             .take(3)
-            .map(|(name, bytes)| format!("{name} {}", fmt::bytes(*bytes)))
+            .map(|h| format!("{} {}", h.name, fmt::bytes(h.bytes)))
             .collect::<Vec<_>>()
             .join(", ");
         ui.add_space(4.0);
@@ -303,6 +284,79 @@ fn memory(ui: &mut Ui, snap: &Snapshot, g: &AdapterGpuStats, gh: &GpuHistory, in
         );
     }
     ui.add_space(8.0);
+}
+
+/// Whether a program that needs so much video memory would still fit, and
+/// what to close when it would not: asked before a game is started.
+fn would_fit(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    g: &AdapterGpuStats,
+    holders: &[anabolic_core::vram::Holding],
+    index: usize,
+) {
+    use anabolic_core::vram::Fit;
+    const GB: f64 = (1u64 << 30) as f64;
+    let id = egui::Id::new(("would-fit", index));
+    let mut needs: f64 = ui.data(|d| d.get_temp(id)).unwrap_or(8.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Would a game fit that needs").color(theme::TEXT_WEAK));
+        ui.add(
+            egui::DragValue::new(&mut needs)
+                .range(0.5..=64.0)
+                .speed(0.05)
+                .max_decimals(1)
+                .suffix(" GB"),
+        )
+        .on_hover_text(
+            "How much video memory it asks for: its requirements say, and many games show it \
+             on their graphics settings screen. Drag, or click to type.",
+        );
+        ui.label(RichText::new("of video memory?").color(theme::TEXT_WEAK));
+        let free = g.dedicated_total.saturating_sub(g.dedicated_used);
+        let fit = anabolic_core::vram::fit(
+            g.dedicated_total,
+            g.dedicated_used,
+            holders,
+            (needs * GB) as u64,
+            snap.own_pid,
+        );
+        let (color, text) = match fit {
+            Fit::Fits => (theme::GOOD, format!("Yes: {} is free.", fmt::bytes(free))),
+            Fit::AfterClosing(close) => (
+                theme::ELEVATED_TEXT,
+                format!(
+                    "Not in the {} that is free. Closing {} makes room.",
+                    fmt::bytes(free),
+                    list(
+                        &close
+                            .iter()
+                            .map(|h| format!("{} ({})", h.name, fmt::bytes(h.bytes)))
+                            .collect::<Vec<_>>()
+                    )
+                ),
+            ),
+            Fit::Never { at_most } => (
+                theme::BAD,
+                format!(
+                    "No: with every program closed {} would be free, of the card's {}.",
+                    fmt::bytes(at_most),
+                    fmt::bytes(g.dedicated_total)
+                ),
+            ),
+        };
+        ui.label(RichText::new(text).color(color));
+    });
+    ui.data_mut(|d| d.insert_temp(id, needs));
+}
+
+/// "a", "a and b", "a, b and c".
+fn list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [most @ .., last] => format!("{} and {last}", most.join(", ")),
+    }
 }
 
 /// The numbers under the graphs.

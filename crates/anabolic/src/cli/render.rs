@@ -452,7 +452,7 @@ fn title(key: &str) -> String {
         .enumerate()
         .map(|(i, word)| match word {
             "pid" | "cpu" | "gpu" | "id" | "io" | "tcp" | "udp" | "dns" | "ip" | "dpc" | "isr"
-            | "sid" | "url" => word.to_uppercase(),
+            | "sid" | "url" | "wsl" => word.to_uppercase(),
             _ if i == 0 => {
                 let mut chars = word.chars();
                 chars

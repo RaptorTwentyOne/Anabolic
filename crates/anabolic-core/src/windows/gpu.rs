@@ -1086,6 +1086,73 @@ pub fn watch_processes(pids: &[u32], watch: Duration) -> HashMap<u32, Vec<(usize
         .collect()
 }
 
+/// Display adapters as Windows installed them: one numbered key each.
+const DISPLAY_CLASS: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}";
+
+/// The version of the driver of the adapter with this name, as its maker
+/// numbers it where that can be told, with Windows' own number after it.
+pub fn driver_version(adapter: &str) -> Option<String> {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+
+    use crate::reg;
+
+    let class = reg::open(HKEY_LOCAL_MACHINE, DISPLAY_CLASS, false)?;
+    let mut first = None;
+    for sub in reg::subkeys(&class) {
+        // "0000", "0001", ...; "Properties" and the like are not adapters.
+        if sub.len() != 4 || !sub.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Some(key) = reg::open(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"{DISPLAY_CLASS}\{sub}"),
+            false,
+        ) else {
+            continue;
+        };
+        let (Some(name), Some(version)) = (
+            reg::text(&key, "DriverDesc"),
+            reg::text(&key, "DriverVersion"),
+        ) else {
+            continue;
+        };
+        let told = if name.to_ascii_lowercase().contains("nvidia") {
+            nvidia_version(&version)
+        } else {
+            reg::text(&key, "RadeonSoftwareVersion").filter(|v| !v.trim().is_empty())
+        };
+        let version = match told {
+            Some(told) => format!("{} ({version})", told.trim()),
+            None => version,
+        };
+        if name.eq_ignore_ascii_case(adapter) {
+            return Some(version);
+        }
+        first.get_or_insert(version);
+    }
+    // No name matched (a renamed or remote adapter): with one driver
+    // installed there is no doubt all the same.
+    first
+}
+
+/// NVIDIA's own number is the last five digits of Windows': 32.0.15.8157
+/// is 581.57.
+fn nvidia_version(windows: &str) -> Option<String> {
+    let digits: String = windows
+        .rsplit('.')
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if digits.len() < 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let last = &digits[digits.len() - 5..];
+    Some(format!("{}.{}", &last[..3], &last[3..]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1115,6 +1182,26 @@ mod tests {
                 a.engines.iter().map(|e| &*e.name).collect::<Vec<_>>(),
                 a.temperature
             );
+        }
+    }
+
+    #[test]
+    fn nvidias_version_is_read_from_the_end_of_windows_number() {
+        assert_eq!(nvidia_version("32.0.15.8157").as_deref(), Some("581.57"));
+        assert_eq!(nvidia_version("31.0.15.3623").as_deref(), Some("536.23"));
+        assert_eq!(nvidia_version("27.21.14.5671").as_deref(), Some("456.71"));
+        assert_eq!(nvidia_version("1.2"), None);
+        assert_eq!(nvidia_version("not.a.version.x"), None);
+    }
+
+    /// Whatever draws here has a driver, and Windows knows its version.
+    #[test]
+    fn the_adapters_driver_has_a_version() {
+        let mut sampler = GpuSampler::new();
+        for adapter in sampler.sample() {
+            let version = driver_version(&adapter.name);
+            println!("{}: {version:?}", adapter.name);
+            assert!(version.is_some_and(|v| !v.is_empty()));
         }
     }
 

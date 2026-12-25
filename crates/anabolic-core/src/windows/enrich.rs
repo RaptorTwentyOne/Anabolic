@@ -96,7 +96,7 @@ pub fn user_name(sid: &[u8]) -> Option<String> {
 
 /// The details of one process, read on the calling thread with caches of
 /// its own (the MCP server asks for any process, not the ones on screen).
-pub fn details_of(key: ProcKey, sid: Option<Arc<[u8]>>) -> ProcessDetails {
+pub fn details_of(key: ProcKey, sid: Option<Arc<[u8]>>, name: &str) -> ProcessDetails {
     let mut caches = Caches {
         devices: DeviceMap::build(),
         ..Default::default()
@@ -106,6 +106,7 @@ pub fn details_of(key: ProcKey, sid: Option<Arc<[u8]>>) -> ProcessDetails {
             key,
             sid,
             nt_path: None,
+            name: name.into(),
         },
         &mut caches,
     )
@@ -183,6 +184,25 @@ fn enrich(request: &EnrichRequest, caches: &mut Caches) -> ProcessDetails {
     }
     if pid == 4 && d.description.is_none() {
         d.description = Some("NT Kernel & System".into());
+    }
+    // A virtual machine's worker and its memory run as the machine's own
+    // account: they say which machine that is.
+    if let Some(id) = request.sid.as_deref().and_then(crate::vms::id_of_sid) {
+        let label = crate::vms::label_of(&id);
+        d.description = Some(crate::vms::describe(
+            d.description.as_deref(),
+            label.as_deref(),
+        ));
+    } else if request.sid.is_none()
+        && handle.is_none()
+        && let Some((kind, crate::vms::Role::Memory)) = crate::vms::by_name(&request.name)
+    {
+        // Not elevated: the accounts are not told, and a machine's memory
+        // cannot be opened. Its name is all there is, and says which
+        // machine only of WSL's.
+        let wsl = crate::vms::VmKind::Wsl;
+        let label = (kind == Some(wsl)).then(|| wsl.label());
+        d.description = Some(crate::vms::describe(None, label));
     }
     d
 }

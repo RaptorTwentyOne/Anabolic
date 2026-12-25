@@ -25,7 +25,11 @@ use windows::Win32::System::Threading::{
     THREAD_QUERY_LIMITED_INFORMATION,
 };
 
-use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, OPEN_EXISTING,
+};
+use windows::core::PCWSTR;
 
 use crate::model::ProcKey;
 use crate::modules::{Symbolizer, kernel_modules, process_modules};
@@ -546,12 +550,89 @@ const NAMED_TYPES: [&str; 11] = [
 ];
 const MAX_MATCHES: usize = 5_000;
 
+/// `FILE_INFORMATION_CLASS`: the processes that use a file.
+const FILE_PROCESS_IDS_USING_FILE: u32 = 47;
+
+/// The processes that have the file or folder at `path` open, or loaded as
+/// a program or a library, as the kernel tells them. The file is asked: no
+/// process is opened, so a program that has nothing to do with it (a game,
+/// say) is never touched to learn that.
+pub fn users_of(path: &std::path::Path) -> Result<Vec<u32>, String> {
+    let name = crate::util::wide(&path.to_string_lossy());
+    // Asking for its attributes only: succeeds on a file somebody holds
+    // exclusively, which is the one that gets asked about.
+    let file = unsafe {
+        CreateFileW(
+            PCWSTR(name.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    }
+    .map_err(|e| error_text(&e))?;
+    let file = OwnedHandle(file);
+    let own = std::process::id();
+    // FILE_PROCESS_IDS_USING_FILE_INFORMATION: a count in the first word,
+    // then as many process ids, a word each.
+    let mut words = 128;
+    loop {
+        let mut buffer = vec![0usize; words];
+        let mut io = [0usize; 2];
+        let status = unsafe {
+            ntapi::NtQueryInformationFile(
+                file.raw(),
+                io.as_mut_ptr().cast(),
+                buffer.as_mut_ptr().cast(),
+                (words * size_of::<usize>()) as u32,
+                FILE_PROCESS_IDS_USING_FILE,
+            )
+        };
+        if status == ntapi::STATUS_INFO_LENGTH_MISMATCH && words < 1 << 17 {
+            words *= 4;
+            continue;
+        }
+        if !ntapi::nt_success(status) {
+            return Err(ntapi::status_message(status));
+        }
+        let count = (buffer[0] as u32 as usize).min(words - 1);
+        return Ok(buffer[1..=count]
+            .iter()
+            .map(|&pid| pid as u32)
+            .filter(|&pid| pid != own)
+            .collect());
+    }
+}
+
+/// Who uses `query`, when it is the full path of a file and the system can
+/// say (not every file system does). A file is asked of the system itself,
+/// which tells who has it open or loaded without a process being opened,
+/// and only those are then looked into for the handles. A folder is held
+/// through the files in it, and those only the handles of every process
+/// tell: the system goes through every handle there is for each file it is
+/// asked about (some 60 ms on a busy PC), so asking it of every file in a
+/// folder would take far longer than that search.
+fn users_when_a_file(query: &str) -> Option<Vec<u32>> {
+    let path = std::path::Path::new(query.trim());
+    if path.is_absolute() && path.is_file() {
+        users_of(path).ok()
+    } else {
+        None
+    }
+}
+
 /// Every handle in the system whose name contains `query` (case-insensitive),
 /// e.g. the file a process keeps locked. Duplicates handles out of every
-/// process except those named in `exclude`.
+/// process except those named in `exclude` and those whose name holds one
+/// of `never` (anti-cheat software); with `only`, out of those processes
+/// and no other.
 pub fn find_handles(
     query: &str,
+    only: Option<&[u32]>,
     exclude: &[String],
+    never: &[String],
     types: &HashMap<u16, Arc<str>>,
     devices: &DeviceMap,
 ) -> Result<FindReport, String> {
@@ -577,23 +658,36 @@ pub fn find_handles(
         .collect();
 
     let own = std::process::id();
+    let mut report = FindReport {
+        query: query.to_string(),
+        users: only.map(|pids| {
+            pids.iter()
+                .map(|pid| {
+                    (
+                        *pid,
+                        names.get(pid).cloned().unwrap_or_else(|| Arc::from("?")),
+                    )
+                })
+                .collect()
+        }),
+        ..Default::default()
+    };
+    // Nobody to look into: the handle table is not even read.
+    if only.is_some_and(|pids| pids.is_empty()) {
+        report.took = started.elapsed();
+        return Ok(report);
+    }
     let (per_pid, _) = with_handle_table(|table| {
         let mut per_pid: HashMap<u32, Vec<HandleEntry>> = HashMap::new();
         for h in table {
-            if named.contains(&h.ObjectTypeIndex) {
-                per_pid
-                    .entry(h.UniqueProcessId as u32)
-                    .or_default()
-                    .push(entry(h));
+            let pid = h.UniqueProcessId as u32;
+            if named.contains(&h.ObjectTypeIndex) && only.is_none_or(|pids| pids.contains(&pid)) {
+                per_pid.entry(pid).or_default().push(entry(h));
             }
         }
         per_pid
     })?;
 
-    let mut report = FindReport {
-        query: query.to_string(),
-        ..Default::default()
-    };
     let mut namer = Namer::new();
     let mut pids: Vec<u32> = per_pid.keys().copied().collect();
     pids.sort_unstable();
@@ -603,7 +697,16 @@ pub fn find_handles(
             continue;
         }
         if exclude.iter().any(|x| x.eq_ignore_ascii_case(&process)) {
-            report.skipped.push((process, pid, "excluded".into()));
+            report
+                .skipped
+                .push((process, pid, "listed under Skip".into()));
+            continue;
+        }
+        let lower = process.to_lowercase();
+        if never.iter().any(|part| lower.contains(part.as_str())) {
+            report
+                .skipped
+                .push((process, pid, "anti-cheat software, left alone".into()));
             continue;
         }
         let target = match unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid) } {
@@ -748,8 +851,21 @@ impl Bench {
         crate::threads::call_stack(key, tid, &mut self.modules.symbols)
     }
 
-    pub(super) fn find(&mut self, query: &str, exclude: &[String]) -> Result<FindReport, String> {
-        find_handles(query, exclude, &self.types, &self.devices)
+    pub(super) fn find(
+        &mut self,
+        query: &str,
+        exclude: &[String],
+        never: &[String],
+    ) -> Result<FindReport, String> {
+        let users = users_when_a_file(query);
+        find_handles(
+            query,
+            users.as_deref(),
+            exclude,
+            never,
+            &self.types,
+            &self.devices,
+        )
     }
 }
 
@@ -871,6 +987,17 @@ mod tests {
         let marker = format!("anabolic-lock-{}.txt", std::process::id());
         let path = dir.join(&marker);
         std::fs::write(&path, b"held").unwrap();
+        // The system names nobody for a file nobody has open (a virus
+        // scanner may look at a new file for a moment).
+        let mut users = users_of(&path).unwrap();
+        for _ in 0..20 {
+            if users.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            users = users_of(&path).unwrap();
+        }
+        assert_eq!(users, Vec::<u32>::new());
         // The child inherits the open file as its stdin and sits on it.
         let mut child = std::process::Command::new("cmd")
             .args([
@@ -883,6 +1010,33 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let types = object_type_names();
         let pid = child.id();
+        // Asked of the file itself: the child is named, and this process,
+        // which opens the file only to ask, is left out.
+        let users = users_of(&path).unwrap();
+        assert!(users.contains(&pid), "{users:?}");
+        assert!(!users.contains(&std::process::id()), "{users:?}");
+        // Which is what a search for the file's path starts with; one for a
+        // folder, or for a part of a name, has every process to look into.
+        assert!(
+            users_when_a_file(&format!(" {} ", path.display()))
+                .is_some_and(|users| users.contains(&pid))
+        );
+        assert_eq!(users_when_a_file(&dir.to_string_lossy()), None);
+        assert_eq!(users_when_a_file(&marker), None);
+        // The handles are read out of that child and no other process:
+        // nothing else on the machine is opened by this test.
+        let only = [pid];
+        let search = |exclude: &[String], never: &[String]| {
+            find_handles(
+                &path.to_string_lossy(),
+                Some(&only),
+                exclude,
+                never,
+                &types,
+                &DeviceMap::build(),
+            )
+            .unwrap()
+        };
         let found = |report: &FindReport| {
             report
                 .matches
@@ -892,27 +1046,59 @@ mod tests {
         // A busy machine (the whole test run at once) can leave a file's
         // name unread in time: looks for up to ten seconds before it counts
         // as missed.
-        let mut report = find_handles(&marker, &[], &types, &DeviceMap::build()).unwrap();
+        let mut report = search(&[], &[]);
         for _ in 0..20 {
             if found(&report) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(500));
-            report = find_handles(&marker, &[], &types, &DeviceMap::build()).unwrap();
+            report = search(&[], &[]);
         }
+        // Left alone when its name is listed, or holds a part that is.
+        let listed = search(&["CMD.EXE".to_string()], &[]);
+        let part = search(&[], &["md.e".to_string()]);
+        // Nobody to look into: nothing is opened, and nothing found.
+        let nobody = find_handles(
+            &path.to_string_lossy(),
+            Some(&[]),
+            &[],
+            &[],
+            &types,
+            &DeviceMap::build(),
+        )
+        .unwrap();
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_file(&path);
         assert!(
-            report
-                .matches
-                .iter()
-                .any(|m| m.pid == child.id() && m.name.ends_with(&marker)),
+            found(&report),
             "{} processes, {} handles, matches {:?}",
             report.processes,
             report.handles,
             report.matches
         );
+        assert_eq!(report.processes, 1);
+        assert!(report.matches.iter().all(|m| m.pid == pid));
+        assert_eq!(
+            report
+                .users
+                .as_deref()
+                .map(|u| u.iter().map(|u| u.0).collect::<Vec<_>>()),
+            Some(vec![pid])
+        );
+        for (left, why) in [(&listed, "listed under Skip"), (&part, "anti-cheat")] {
+            assert_eq!(left.processes, 0, "{why}");
+            assert!(left.matches.is_empty(), "{why}");
+            assert!(
+                left.skipped
+                    .iter()
+                    .any(|(_, p, w)| *p == pid && w.contains(why)),
+                "{:?}",
+                left.skipped
+            );
+        }
+        assert_eq!((nobody.processes, nobody.handles), (0, 0));
+        assert!(nobody.users.is_some_and(|users| users.is_empty()));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

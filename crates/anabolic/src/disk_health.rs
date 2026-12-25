@@ -49,7 +49,7 @@ impl DiskHealth {
             .name("disk-health".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::health::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         self.at = Some(Instant::now());
         if spawned.is_ok() {

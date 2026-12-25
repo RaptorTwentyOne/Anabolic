@@ -102,6 +102,18 @@ pub fn span(d: Duration) -> String {
     }
 }
 
+/// A long span in words: "8 s", "29 min", "2 h 5 min", "5 d 18 h".
+pub fn days(d: Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 86_400 {
+        span(d)
+    } else if secs % 86_400 < 3600 {
+        format!("{} d", secs / 86_400)
+    } else {
+        format!("{} d {} h", secs / 86_400, secs / 3600 % 24)
+    }
+}
+
 /// Steady growth of a process, in a line: "handles +6,000/h for 29 min
 /// (1,000 → 3,900)".
 pub fn leak(l: &anabolic_core::growth::Leak) -> String {

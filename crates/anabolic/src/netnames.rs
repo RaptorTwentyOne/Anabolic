@@ -50,7 +50,7 @@ impl Names {
         }
         let (resolver, results) = self.resolver.get_or_insert_with(|| {
             let ctx = ctx.clone();
-            Resolver::start(move || crate::stalls::wake(&ctx))
+            Resolver::start(move || crate::repaint(&ctx))
         });
         for (ip, name) in results.try_iter() {
             self.asked.remove(&ip);

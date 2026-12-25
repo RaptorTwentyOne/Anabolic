@@ -267,6 +267,17 @@ impl App {
         );
         row(
             ui,
+            "Warn when video memory is full",
+            "When a graphics card's own memory is full and a program has to keep part of what \
+             it wanted there in system memory, which makes games stutter, a bar names the \
+             program that is short and who holds the rest; with the window closed, a \
+             notification.",
+            |ui| {
+                ui.checkbox(&mut self.settings.vram_alert, "");
+            },
+        );
+        row(
+            ui,
             "Warn about a program in many copies",
             "When one program runs this many times over from the same starter (a script or a \
              build gone wrong), a bar says who started them and can end them all; with the window \
@@ -443,10 +454,21 @@ impl App {
         row(
             ui,
             "Keep watching with the Stutters page closed",
-            "Frame times and driver latency are traced all the time, so a game played with the \
-             window closed is measured too. Costs a little CPU while it runs.",
+            "Frame times, sound dropouts and driver latency are traced all the time, so a game \
+             played with the window closed is measured too. Costs a little CPU while it runs.",
             |ui| {
                 ui.checkbox(&mut self.settings.watch_stutters, "");
+            },
+        );
+        #[cfg(windows)]
+        row(
+            ui,
+            crate::sessions_view::BY_ITSELF,
+            crate::sessions_view::BY_ITSELF_WHY,
+            |ui| {
+                ui.add_enabled_ui(self.elevated, |ui| {
+                    ui.checkbox(&mut self.settings.record_sessions, "");
+                });
             },
         );
     }
@@ -545,6 +567,15 @@ impl App {
         );
     }
 
+    /// Opens the project's bug form in the browser.
+    pub(super) fn report_problem(&mut self) {
+        let system = anabolic_core::report::os_version();
+        self.actions.run(Action::OpenUrl(crate::feedback::bug_form(
+            system.as_deref(),
+            self.elevated,
+        )));
+    }
+
     fn about_section(&mut self, ui: &mut Ui) {
         heading(ui, "About");
         row(
@@ -560,6 +591,20 @@ impl App {
                     .clicked()
                 {
                     self.help_open = true;
+                }
+            },
+        );
+        row(
+            ui,
+            crate::feedback::REPORT,
+            crate::feedback::REPORT_ABOUT,
+            |ui| {
+                if ui.button(crate::feedback::REPORT).clicked() {
+                    self.report_problem();
+                }
+                if ui.button("Discussions").clicked() {
+                    self.actions
+                        .run(Action::OpenUrl(crate::feedback::DISCUSSIONS.into()));
                 }
             },
         );

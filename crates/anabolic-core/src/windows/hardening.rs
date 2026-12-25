@@ -20,12 +20,13 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, HIGH_PRIORITY_CLASS, MEMORY_PRIORITY_INFORMATION,
-    MEMORY_PRIORITY_NORMAL, OpenProcessToken, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    GetCurrentProcess, GetCurrentThread, GetPriorityClass, HIGH_PRIORITY_CLASS,
+    MEMORY_PRIORITY_INFORMATION, MEMORY_PRIORITY_NORMAL, NORMAL_PRIORITY_CLASS, OpenProcessToken,
+    PROCESS_CREATION_FLAGS, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
     PROCESS_POWER_THROTTLING_STATE, ProcessMemoryPriority, ProcessPowerThrottling,
     SetPriorityClass, SetProcessInformation, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
-    THREAD_PRIORITY_BELOW_NORMAL,
+    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows::core::{PCWSTR, w};
 
@@ -208,10 +209,48 @@ pub fn pin_working_set(min_bytes: usize) -> Result<(), String> {
     .map_err(|e| error_text(&e))
 }
 
+/// The priority class Anabolic gave up for a game; 0 while it has not.
+static GAVE_WAY_FROM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Anabolic stands back for a game, or comes forward again. It runs at
+/// high priority to stay usable when the machine is not; while a game is
+/// in front nobody is using it, and at high priority each of its refreshes
+/// would run ahead of the game's threads where no processor is free. So
+/// its class goes to normal, and back to what it was afterwards.
+pub fn give_way(on: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        let process = GetCurrentProcess();
+        if on {
+            let class = GetPriorityClass(process);
+            // Only from above: one already at normal or below stays.
+            if class == HIGH_PRIORITY_CLASS.0
+                && GAVE_WAY_FROM
+                    .compare_exchange(0, class, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                let _ = SetPriorityClass(process, NORMAL_PRIORITY_CLASS);
+            }
+        } else {
+            let class = GAVE_WAY_FROM.swap(0, Relaxed);
+            if class != 0 {
+                let _ = SetPriorityClass(process, PROCESS_CREATION_FLAGS(class));
+            }
+        }
+    }
+}
+
+/// Anabolic is standing back for a game now.
+pub fn gives_way() -> bool {
+    GAVE_WAY_FROM.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 pub fn set_current_thread_priority(priority: ThreadPriority) {
     let priority = match priority {
         ThreadPriority::BelowNormal => THREAD_PRIORITY_BELOW_NORMAL,
         ThreadPriority::AboveNormal => THREAD_PRIORITY_ABOVE_NORMAL,
+        // 15 in every class but realtime.
+        ThreadPriority::Urgent => THREAD_PRIORITY_TIME_CRITICAL,
         // Lowers the thread's disk and memory priority with its CPU's.
         ThreadPriority::Background => {
             windows::Win32::System::Threading::THREAD_MODE_BACKGROUND_BEGIN

@@ -36,7 +36,7 @@ impl ChangesView {
             .name("changes".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::changes::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.reading = Some(rx);

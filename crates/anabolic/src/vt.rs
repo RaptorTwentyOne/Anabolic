@@ -149,7 +149,7 @@ fn work() {
             s.reports.insert(hash, report);
         });
         if let Some(ctx) = CTX.get() {
-            ctx.request_repaint();
+            crate::repaint(ctx);
         }
         std::thread::sleep(if wait {
             Duration::from_secs(60)

@@ -217,7 +217,7 @@ pub(super) fn development_tab(
     });
     ui.horizontal(|ui| {
         if view.filter_box(ui, "Filter: port, tool, program", rows.len(), total) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.label(
             RichText::new(

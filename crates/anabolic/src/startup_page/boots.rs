@@ -37,7 +37,7 @@ impl BootsView {
             .name("boots".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::boot::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         match spawned {
             Ok(_) => self.reading = Some(rx),
@@ -793,16 +793,10 @@ mod tests {
             Some("Windows Update")
         );
         assert_eq!(
-            who(&e("StartMenuExperienceHost.exe", r"PC\Cosmus")).as_deref(),
+            who(&e("StartMenuExperienceHost.exe", r"PC\Ada")).as_deref(),
             Some("you, from the Start menu")
         );
-        assert_eq!(
-            who(&e("winlogon.exe", r"PC\Cosmus")).as_deref(),
-            Some("you")
-        );
-        assert_eq!(
-            who(&e("game.exe", r"PC\Cosmus")).as_deref(),
-            Some("game.exe")
-        );
+        assert_eq!(who(&e("winlogon.exe", r"PC\Ada")).as_deref(), Some("you"));
+        assert_eq!(who(&e("game.exe", r"PC\Ada")).as_deref(), Some("game.exe"));
     }
 }

@@ -1627,7 +1627,7 @@ pub fn show(
     }
     let sort_before = page.view.sort;
     if page.refilter() || page.dirty {
-        ui.ctx().request_repaint();
+        crate::repaint(ui.ctx());
     }
 
     // The selected step, beside the list.
@@ -1735,7 +1735,7 @@ pub fn show(
     });
     if let Some(how) = narrow {
         page.narrow(how);
-        ui.ctx().request_repaint();
+        crate::repaint(ui.ctx());
     }
     if page.view.sort != sort_before {
         page.sort_refused = false;

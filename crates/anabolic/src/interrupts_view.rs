@@ -40,7 +40,7 @@ impl InterruptsView {
             .name("interrupts".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::interrupts::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.reading = Some(rx);

@@ -364,8 +364,14 @@ impl Bench {
     }
 
     /// Every open file and mapped file (what `lsof` lists) whose path holds
-    /// `query`, case aside, in every process but those named in `exclude`.
-    pub(super) fn find(&mut self, query: &str, exclude: &[String]) -> Result<FindReport, String> {
+    /// `query`, case aside, in every process but those named in `exclude`
+    /// and those whose name holds one of `never`.
+    pub(super) fn find(
+        &mut self,
+        query: &str,
+        exclude: &[String],
+        never: &[String],
+    ) -> Result<FindReport, String> {
         let started = Instant::now();
         let wanted = query.to_lowercase();
         if wanted.is_empty() {
@@ -386,6 +392,10 @@ impl Bench {
                 continue;
             }
             if exclude.iter().any(|x| x.eq_ignore_ascii_case(&stat.comm)) {
+                continue;
+            }
+            let lower = stat.comm.to_lowercase();
+            if never.iter().any(|part| lower.contains(part.as_str())) {
                 continue;
             }
             let process: Arc<str> = Arc::from(stat.comm.as_str());
@@ -493,7 +503,14 @@ mod tests {
             .stdin(std::fs::File::open(&path).unwrap())
             .spawn()
             .unwrap();
-        let report = Bench::new().find("HELD.TXT", &[]).unwrap();
+        let report = Bench::new().find("HELD.TXT", &[], &[]).unwrap();
+        // Left alone when its name is listed, or holds a part that is.
+        let listed = Bench::new()
+            .find("HELD.TXT", &["SLEEP".to_string()], &[])
+            .unwrap();
+        let part = Bench::new()
+            .find("HELD.TXT", &[], &["lee".to_string()])
+            .unwrap();
         let object = std::fs::metadata(&path).map(|m| object_id(&m)).unwrap();
         let holders = holders_of(object, &[std::process::id()]).unwrap();
         let _ = child.kill();
@@ -512,6 +529,13 @@ mod tests {
                 .iter()
                 .any(|(pid, _, fds, _)| *pid == child.id() && fds == &[0])
         );
+        for left in [&listed, &part] {
+            assert!(
+                !left.matches.iter().any(|m| m.pid == child.id()),
+                "{:?}",
+                left.matches
+            );
+        }
     }
 
     #[test]

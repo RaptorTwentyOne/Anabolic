@@ -42,13 +42,14 @@ impl AnabolicMcp {
                 + Self::activity_tools()
                 + Self::space_tools()
                 + Self::profile_tools()
+                + Self::session_tools()
                 + Self::action_tools(),
         }
     }
 }
 
 #[cfg(windows)]
-const INSTRUCTIONS: &str = "Anabolic is a performance monitoring and diagnostics tool running on this Windows PC. Its tools read what the machine is doing (processes, CPU per core, memory, disks with their partitions and the files being read and written, what fills each drive, network connections and DNS lookups, GPUs, temperatures, devices and their drivers, settings and states that cost speed (a checkup), services, startup programs and everything else that starts by itself, how long boots take, what crashed and why, frame times and driver latency, a 7-day history), record what programs do step by step, sample where a process spends its processor time, and act on it (end, suspend or reprioritise processes, control services, block programs from the network, turn startup programs off, write memory dumps).
+const INSTRUCTIONS: &str = "Anabolic is a performance monitoring and diagnostics tool running on this Windows PC. Its tools read what the machine is doing (processes, CPU per core, memory, disks with their partitions and the files being read and written, what fills each drive, network connections and DNS lookups, GPUs, temperatures, devices and their drivers, settings and states that cost speed (a checkup), services, startup programs and everything else that starts by itself, how long boots take, what crashed and why, frame times and driver latency, a 7-day history), record what programs do step by step, record a game's session with what each of its stutters was spent on (record_session, then get_sessions for the ones kept; no process is opened for it), sample where a process spends its processor time, and act on it (end, suspend or reprioritise processes, control services, block programs from the network, turn startup programs off, write memory dumps).
 
 Start with get_system_overview, then list_processes or get_process. Times are local. Rates are per second (_bps = bytes per second).
 
@@ -337,6 +338,7 @@ mod tests {
             + AnabolicMcp::activity_tools()
             + AnabolicMcp::space_tools()
             + AnabolicMcp::profile_tools()
+            + AnabolicMcp::session_tools()
             + AnabolicMcp::action_tools();
         let tools = router.list_all();
         let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
@@ -374,10 +376,13 @@ mod tests {
                 "get_program_history",
                 "get_sensors",
                 "get_service",
+                "get_sessions",
+                "get_sleep",
                 "get_stutters",
                 "get_system_overview",
                 "get_thread_stacks",
                 "get_timer_resolution",
+                "get_virtual_machines",
                 "get_wait_chain",
                 "get_wifi",
                 "lift_limit",
@@ -395,6 +400,7 @@ mod tests {
                 "list_startup_items",
                 "profile_process",
                 "record_activity",
+                "record_session",
                 "resume_process",
                 "set_affinity",
                 "set_efficiency_mode",

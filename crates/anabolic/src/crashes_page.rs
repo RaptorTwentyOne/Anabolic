@@ -57,7 +57,7 @@ impl CrashesView {
             .name("crashes".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::crashes::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         match spawned {
             Ok(_) => {
@@ -146,21 +146,87 @@ fn ran(ms: u64) -> String {
 fn kind_color(kind: CrashKind) -> egui::Color32 {
     match kind {
         CrashKind::Crash | CrashKind::StopError => theme::BAD,
-        CrashKind::Hang | CrashKind::DriverReset | CrashKind::GpuError => theme::ELEVATED_TEXT,
+        CrashKind::Hang | CrashKind::DriverReset | CrashKind::GpuError | CrashKind::Hardware => {
+            theme::ELEVATED_TEXT
+        }
         CrashKind::Stall | CrashKind::Leak => theme::TEXT_WEAK,
+    }
+}
+
+/// A line's colour: its kind's, and for a hardware error what it is about:
+/// red for a loss on one of the machine's own parts, weak for a disk that
+/// is not the machine's.
+fn color(c: &Crash) -> egui::Color32 {
+    match c.hardware {
+        Some(h) if h.lost() => theme::BAD,
+        Some(h) if h.own != Some(true) => theme::TEXT_WEAK,
+        _ => kind_color(c.kind),
     }
 }
 
 /// What it was, short: the cause in words, or the detail's first line.
 fn what(c: &Crash) -> String {
-    cause(c)
-        .or_else(|| {
-            c.detail
-                .as_deref()
-                .and_then(|d| d.lines().next())
-                .map(str::to_string)
-        })
-        .unwrap_or_default()
+    match cause(c) {
+        Some(cause) if c.burst > 1 => format!("{cause}, {} times", c.burst),
+        Some(cause) => cause,
+        None => c
+            .detail
+            .as_deref()
+            .and_then(|d| d.lines().next())
+            .map(str::to_string)
+            .unwrap_or_default(),
+    }
+}
+
+/// What a hardware error means and what to do about it.
+fn hardware_words(h: anabolic_core::crashes::Hardware) -> &'static str {
+    use anabolic_core::crashes::Part;
+    match (h.part, h.own, h.corrected) {
+        (Part::Disk | Part::FileSystem, Some(false) | None, _) => {
+            "As far as can be told now this was not one of this PC's own drives, and it says \
+             nothing about their health. Pulling out a USB disk, or unmounting an image while \
+             it is in use, logs errors like these."
+        }
+        (Part::FileSystem, ..) => {
+            "The volume is on one of this PC's own drives. Windows repairs most of these by \
+             itself; chkdsk with /scan checks the volume while it stays in use. When it comes \
+             back, look at the drive under it."
+        }
+        (Part::Disk, _, false) => {
+            "One of this PC's own drives failed to read or write, and it was not recovered. \
+             Copy what matters off it first; then check the drive with its maker's tool, and \
+             its cable or slot."
+        }
+        (Part::Disk, _, true) => {
+            "The drive answered in the end; whatever read or wrote there waited meanwhile. \
+             Once is noise. When it keeps coming: the drive's firmware, its cable or slot, its \
+             heat, and for an NVMe drive its link's power saving."
+        }
+        (Part::PciExpress, ..) => {
+            "A transfer between the motherboard and a card or drive went wrong and was sent \
+             again. One costs nothing; a steady stream points at how the card or its riser \
+             cable sits, or at the link's power saving (ASPM)."
+        }
+        (_, _, false) => {
+            "Windows could not go on past this: a blue screen or a sudden restart goes with \
+             it. An overclock, memory timings (XMP or EXPO), an undervolt or heat are the usual \
+             causes; a part that does it at default settings is faulty."
+        }
+        (_, _, true) => {
+            "Corrected, so nothing was lost; it still shows a part working at the edge of what \
+             it holds. An overclock, memory timings (XMP or EXPO), an undervolt or heat are the \
+             usual causes."
+        }
+    }
+}
+
+/// Whether the part a hardware error is about is the machine's own.
+fn whose(h: anabolic_core::crashes::Hardware) -> &'static str {
+    match h.own {
+        Some(true) => "Yes",
+        Some(false) => "No",
+        None => "Cannot be told now",
+    }
 }
 
 fn matches(c: &Crash, filter: &str) -> bool {
@@ -227,7 +293,12 @@ pub fn show(ui: &mut Ui, view: &mut CrashesView, out: &mut Vec<UiCmd>) {
         ui.add_space(12.0);
         panes::weak(
             ui,
-            "Nothing crashed, hung or had to be reset as far back as the records go.",
+            if cfg!(windows) {
+                "Nothing crashed, hung or had to be reset, and the hardware reported no error, \
+                 as far back as the records go."
+            } else {
+                "Nothing crashed, hung or had to be reset as far back as the records go."
+            },
         );
         return;
     }
@@ -235,7 +306,7 @@ pub fn show(ui: &mut Ui, view: &mut CrashesView, out: &mut Vec<UiCmd>) {
     let shown: Vec<usize> = (0..crashes.crashes.len())
         .filter(|&i| {
             let c = &crashes.crashes[i];
-            (!view.serious || c.kind.serious())
+            (!view.serious || c.serious())
                 && view
                     .program
                     .as_deref()
@@ -285,6 +356,7 @@ fn header(ui: &mut Ui, view: &mut CrashesView, crashes: &Crashes) {
         (CrashKind::Hang, "hung"),
         (CrashKind::DriverReset, "driver resets"),
         (CrashKind::GpuError, "GPU errors"),
+        (CrashKind::Hardware, "hardware errors"),
         (CrashKind::StopError, "stop errors"),
         (CrashKind::Stall, "stalled"),
         (CrashKind::Leak, "thought to leak"),
@@ -364,7 +436,12 @@ fn header(ui: &mut Ui, view: &mut CrashesView, crashes: &Crashes) {
         }
         ui.add_space(8.0);
         ui.checkbox(&mut view.serious, "Only what went away")
-            .on_hover_text("Crashes, hangs that ended a program, driver resets and stop errors");
+            .on_hover_text(if cfg!(windows) {
+                "Crashes, hangs that ended a program, driver resets and stop errors, and \
+                 hardware errors on this PC's own parts that were not corrected"
+            } else {
+                "Crashes, hangs that ended a program, driver resets and stop errors"
+            });
         ui.add_space(8.0);
         if let Some(program) = view.program.clone() {
             let chip = ui
@@ -466,16 +543,18 @@ fn group_table(
                                     }
                                 }
                                 kinds.sort();
-                                let text = kinds
-                                    .iter()
-                                    .map(|(k, n)| format!("{} ×{n}", k.label()))
-                                    .collect::<Vec<_>>()
-                                    .join(", ");
                                 let first = kinds.first().map_or(CrashKind::Leak, |(k, _)| *k);
-                                ui.add(
-                                    Label::new(RichText::new(text).color(kind_color(first)))
-                                        .truncate(),
-                                );
+                                let (text, tint) = if first == CrashKind::Hardware {
+                                    hardware_summary(crashes, &items)
+                                } else {
+                                    let text = kinds
+                                        .iter()
+                                        .map(|(k, n)| format!("{} ×{n}", k.label()))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    (text, kind_color(first))
+                                };
+                                ui.add(Label::new(RichText::new(text).color(tint)).truncate());
                             }
                         });
                     }
@@ -546,10 +625,8 @@ fn each_table(
                             }
                             2 => {
                                 ui.add(
-                                    Label::new(
-                                        RichText::new(c.kind.label()).color(kind_color(c.kind)),
-                                    )
-                                    .truncate(),
+                                    Label::new(RichText::new(c.kind.label()).color(color(c)))
+                                        .truncate(),
                                 );
                             }
                             3 => {
@@ -590,6 +667,31 @@ fn each_table(
     }
 }
 
+/// A part's hardware errors in a line: each cause with how many events,
+/// in the colour of the worst of them.
+fn hardware_summary(crashes: &[Crash], items: &[usize]) -> (String, egui::Color32) {
+    let mut causes: Vec<(String, u32)> = Vec::new();
+    for &i in items {
+        let c = &crashes[i];
+        let cause = cause(c).unwrap_or_else(|| c.kind.label().to_string());
+        match causes.iter_mut().find(|(known, _)| *known == cause) {
+            Some((_, n)) => *n += c.times(),
+            None => causes.push((cause, c.times())),
+        }
+    }
+    let text = causes
+        .iter()
+        .map(|(cause, n)| format!("{cause} ×{n}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let colors: Vec<egui::Color32> = items.iter().map(|&i| color(&crashes[i])).collect();
+    let tint = [theme::BAD, theme::ELEVATED_TEXT]
+        .into_iter()
+        .find(|c| colors.contains(c))
+        .unwrap_or(theme::TEXT_WEAK);
+    (text, tint)
+}
+
 fn menu(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) {
     let mut item = |ui: &mut Ui, text: &str, cmd: UiCmd| {
         if ui.button(text).clicked() {
@@ -627,7 +729,8 @@ fn menu(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) {
 /// What to search the web for: the program, the module and the code; for
 /// a stop, its name and the driver.
 fn search(c: &Crash) -> Option<String> {
-    if c.kind == CrashKind::GpuError {
+    // The driver or the log's source, and its event.
+    if matches!(c.kind, CrashKind::GpuError | CrashKind::Hardware) {
         return Some(format!("{} event {}", c.module.as_deref()?, c.code?));
     }
     if matches!(c.kind, CrashKind::StopError | CrashKind::DriverReset) {
@@ -678,8 +781,17 @@ fn details(c: &Crash) -> String {
     add("Ran for", c.ran_ms.map(ran));
     add("Cause", cause(c));
     let kernel = c.kernel.as_deref();
+    if let Some(h) = c.hardware {
+        add("This PC's own part", Some(whose(h).to_string()));
+        add(
+            "Logged by",
+            c.module
+                .as_ref()
+                .map(|m| c.code.map_or(m.clone(), |id| format!("{m}, event {id}"))),
+        );
+    }
     let module = if kernel.is_some() { "Driver" } else { "Module" };
-    add(module, c.module.clone());
+    add(module, c.module.clone().filter(|_| c.hardware.is_none()));
     add(&format!("{module} path"), c.module_path.clone());
     add(&format!("{module} version"), c.module_version.clone());
     if let Some(k) = kernel {
@@ -700,6 +812,10 @@ fn details(c: &Crash) -> String {
         );
     }
     add("Offset", c.offset.map(|o| format!("0x{o:X}")));
+    add(
+        "Events",
+        (c.burst > 1).then(|| format!("{}, this the last of them", c.burst)),
+    );
     add("Dump", c.dump.clone());
     add("Report", c.report.clone());
     if let Some(d) = &c.detail {
@@ -721,7 +837,7 @@ fn pane(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) -> bool {
                 .clicked();
         });
     });
-    ui.label(RichText::new(c.kind.label()).color(kind_color(c.kind)));
+    ui.label(RichText::new(c.kind.label()).color(color(c)));
     ui.add_space(6.0);
     panes::facts(ui, ("crash-facts", c.at), |ui| {
         panes::fact(ui, "When", when_exactly(c.at));
@@ -731,8 +847,21 @@ fn pane(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) -> bool {
         if let Some(why) = cause(c) {
             panes::fact(ui, "Cause", why);
         }
+        if c.burst > 1 {
+            panes::fact(
+                ui,
+                "How many",
+                format!("{}, this the last of them", c.burst),
+            );
+        }
         let kernel = c.kernel.as_deref();
-        if let Some(m) = &c.module {
+        if let Some(h) = c.hardware {
+            panes::fact(ui, "This PC's own part", whose(h).to_string());
+            if let Some(m) = &c.module {
+                let by = c.code.map_or(m.clone(), |id| format!("{m}, event {id}"));
+                panes::fact(ui, "Logged by", by);
+            }
+        } else if let Some(m) = &c.module {
             let v = c
                 .module_version
                 .as_deref()
@@ -836,6 +965,10 @@ fn pane(ui: &mut Ui, c: &Crash, out: &mut Vec<UiCmd>) -> bool {
             "Windows reset the driver instead of stopping. Many in a short while point at the \
              driver, the card's clocks or its power.",
         );
+    }
+    if let Some(h) = c.hardware {
+        ui.add_space(6.0);
+        panes::weak(ui, hardware_words(h));
     }
     ui.add_space(10.0);
     ui.horizontal_wrapped(|ui| {

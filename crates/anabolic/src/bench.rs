@@ -88,7 +88,7 @@ pub fn scroll_offset(ctx: &egui::Context) -> Option<f32> {
             ctx.request_repaint_after(Duration::from_secs_f32(SOAK_EVERY - into));
             return None;
         }
-        ctx.request_repaint();
+        crate::repaint(ctx);
         let phase = (into * SPEED) % (2.0 * DEPTH);
         return Some(if phase < DEPTH {
             phase
@@ -99,7 +99,7 @@ pub fn scroll_offset(ctx: &egui::Context) -> Option<f32> {
     if b.done || b.wheel {
         return None;
     }
-    ctx.request_repaint();
+    crate::repaint(ctx);
     let t = b.started.elapsed().saturating_sub(WARMUP).as_secs_f32();
     // Down and back up: a triangle wave.
     let phase = (t * SPEED) % (2.0 * DEPTH);
@@ -173,7 +173,7 @@ pub fn frame(ctx: &egui::Context, cpu: Option<f32>, ui: Duration) {
     }
     if b.started.elapsed() < WARMUP {
         if !b.wheel {
-            ctx.request_repaint();
+            crate::repaint(ctx);
         }
         return;
     }
@@ -181,7 +181,7 @@ pub fn frame(ctx: &egui::Context, cpu: Option<f32>, ui: Duration) {
         // A real wheel's next notch wakes the window by itself.
         ctx.request_repaint_after(NOTCH_EVERY);
     } else {
-        ctx.request_repaint();
+        crate::repaint(ctx);
     }
     let interval = ctx.input(|i| i.unstable_dt) * 1000.0;
     let moved = b.moved;

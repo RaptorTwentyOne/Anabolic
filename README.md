@@ -78,15 +78,15 @@ of them freeze, and when they do answer, they say *how much*, not *who* or
 
 | Page | |
 |---|---|
-| **Overview** | The machine at a glance: what is busy, what needs attention (memory running out, a failing disk, a hung program, a leak) and the button that deals with it. |
+| **Overview** | The machine at a glance: what is busy, what needs attention (memory or video memory running out, a failing disk, a hung program, a leak) and the button that deals with it. |
 | **Processes** | A tree, a list or grouped by app, with CPU, memory, disk, network, GPU and video memory. End, suspend, priority, cores, efficiency mode; threads with their stacks, modules with their signatures, handles in words. |
-| **Performance** | Who ran on each core; each disk with its files, health and a speed test; GPUs, temperatures, memory lists, monitors and devices; and a **Checkup** of what costs speed without saying so. |
+| **Performance** | Who ran on each core; each disk with its files, health and a speed test; GPUs, temperatures, memory lists, monitors and devices; a **Checkup** of what costs speed without saying so; and **Sleep**: what keeps the PC awake, and what wakes it. |
 | **History** | Every 10 seconds, the totals and the processes that led, kept for 7 days: "what happened at 14:32". |
 | **Rules** | Per program, as Process Lasso does: priority, cores, efficiency mode, CPU, memory and upload limits, and alerts. |
 | **Services** | Every service with its process, CPU and memory; start, stop, startup type, and everything the Services console sets. |
 | **Startup** | What starts with Windows and what it costs; **Everything**, as Autoruns lists it; and **Boots**: how long each boot took and how the session before it ended. |
-| **Stutters** | Frame rate, 1 % lows and each stutter with what else happened then; DPC/ISR time per driver, as LatencyMon shows it. No game is opened to measure it. |
-| **Crashes** | What crashed, hung or was reset, from Windows' own records; a blue screen's dump read for the driver to blame, as BlueScreenView does; and **What changed** day by day beside them. |
+| **Stutters** | Frame rate, 1 % lows and each stutter with what else happened then; a game's session recorded from start to end, each stutter with what it was spent on, and a card of it to share; sound that dropped out, as Windows' audio engine saw it; DPC/ISR time per driver, as LatencyMon shows it. No game is opened to measure it. |
+| **Crashes** | What crashed, hung or was reset, from Windows' own records; a blue screen's dump read for the driver to blame, as BlueScreenView does; the hardware's own error records (processor, memory, PCI Express, disks); and **What changed** day by day beside them. |
 | **Network** | Traffic and connections per program, open ports, DNS lookups; **Quality** in the manner of PingPlotter, the DNS cache and hosts file, data usage over two months, and Wi-Fi channels. |
 | **Activity** | Process Monitor style: every file, registry key, connection and program a process touches, from a kernel trace. |
 | **Disk space** | What fills a drive, as WizTree does: seven million files in seconds, a treemap, what is safe to clean up, duplicates, and what changed since the last scan. |
@@ -110,8 +110,9 @@ Every page in full:
 
 The machine at a glance: a tile for CPU, memory, disk, network and GPU, each
 with the app behind most of it; what needs attention (memory running out, a
-full or overworked disk, a hung or stuck program, one that keeps growing, a
-hot sensor, a program in many copies) with a button for what can be done;
+graphics card's memory full, a full or overworked disk, a hung or stuck
+program, one that keeps growing, a hot sensor, a program in many copies)
+with a button for what can be done;
 the busiest apps; development servers listening; how full each drive is, a
 click away from what fills it; what started in the last ten minutes; and
 this PC in a few lines.
@@ -133,14 +134,28 @@ and hashes, handles in words, its memory region by region in the manner of
 VMMap (and what grew since the last look), network connections, the
 services a process hosts and the chain of processes that started it,
 including parents that already exited.
+
+A virtual machine's **vmmem** says whose it is. Windows shows a machine as
+a process of that name and no more, and one of Hyper-V's without any
+memory. Here its description is the machine's name in Hyper-V Manager (or
+WSL 2), and its details show the state, how long it has run and the memory
+it holds; for WSL the distributions running in it, the most it may take,
+and how much of the memory Linux's programs use against what is only
+files it keeps cached (and gives back when asked); and Docker's containers
+with the memory of each. It is read from outside: nothing is run in a
+machine. Performance › Virtual machines has the rest: what keeps each
+distribution running, the processes in Linux, what each container uses,
+and what the disks of both take.
 </details>
 
 <details>
 <summary><b>Performance</b></summary>
 
-- **CPU** with who ran on each core; **memory** and its modules, and the
+- **CPU** with who ran on each core; **memory** and its modules, the
   memory lists with what can be given back (standby, modified, working
-  sets, as RAMMap does).
+  sets, as RAMMap does), and the virtual machines that are on with what
+  each holds: a Hyper-V machine's memory is in use and counted to no
+  process.
 - **Each physical disk** with its partitions, the processes and files it
   serves, a speed test in the manner of CrystalDiskMark, and its health: an
   NVMe drive's health log or a SATA drive's SMART data (wear used, hours,
@@ -150,7 +165,11 @@ including parents that already exited.
   programs had to keep in system memory because it was full (a common
   cause of stutter in games); the clocks, power against the limit and, for
   NVIDIA's cards, what holds the clock back, the memory controller's load
-  and PCIe traffic; and how often the driver was reset.
+  and PCIe traffic; and how often the driver was reset. A card that stays
+  full says so in a bar (and in a notification while the window is
+  closed): which program is short, and which other one holds the most of
+  its memory. Before a game is started, the page says whether one that
+  needs so many gigabytes would fit, and what to close when it would not.
 - **Network adapters, process I/O, temperatures and fans**, and every
   monitor on a map of the desktop.
 - **Devices** as Device Manager knows them, the ones with a problem first
@@ -165,7 +184,31 @@ including parents that already exited.
   100 Mbps, the power plan, programs that keep drawing frames behind the
   one in front, a game drawing on the processor's own GPU while a graphics
   card sits by, a monitor plugged into the motherboard, display driver
-  resets, and more, each with where to change it.
+  resets, errors the hardware or a drive of the PC's own reported in the
+  last 30 days, and more, each with where to change it.
+- **Sleep**: what keeps the PC awake, and what wakes it. Who asks Windows
+  to stay awake or to keep the screen on, with the reason each gives (a
+  video playing, a download, a sound stream left open) and, for a sound
+  device, the programs with sound running on it; whether the PC would go
+  to sleep by itself at all, and after how long; the timers set to wake
+  it, the devices allowed to, and what woke it the last times. It is what
+  `powercfg /requests`, `/waketimers`, `/devicequery wake_armed` and
+  `/lastwake` tell, on one page. Nothing is changed. Who asks and the wake
+  timers need Anabolic run as administrator.
+- **Virtual machines**: what runs in WSL 2 and in Docker, without a shell
+  opened in either. What WSL's machine has in memory, what Windows has set
+  aside for it (which is what fills the commit limit) and what Linux does
+  with it;
+  each distribution with what keeps it running (WSL stops one a few
+  seconds after the last program started from Windows ends in it) and the
+  file that is its disk beside what Linux uses in it, since such a file
+  only grows; every Docker container with its share of the processors,
+  memory, network, disk and ports, and what Docker keeps on its disk that
+  nothing uses, as `docker system df` counts it; and the processes in
+  Linux with their command lines and the container each belongs to.
+  Nothing is run in a distribution or a container, none is started, and
+  one in which nothing of yours runs is read once and then left alone, so
+  that looking at it does not keep it running.
 
 Windows lets only drivers read the processor's own temperature sensors, so
 there Anabolic shows the processor's power from its energy meter, the
@@ -235,6 +278,36 @@ stutter with what else happened at that moment, and DPC/ISR time per
 driver, in the manner of LatencyMon, with a live kernel dump for WinDbg a
 click away. Below, the system timer's resolution and every program that
 asked for a finer one. No game is opened to measure it.
+
+**Sessions** keep a game's play from start to end: its pace over the whole
+of it (average, 1 % and 0.1 % lows), a timeline, and every stutter with
+what the late frame was spent on: the game's own work (on its render
+thread or another, and in which module), the graphics driver, reading
+files, a driver's interrupts, another program on its processors, video
+memory being moved, or waiting. Stutters at equal intervals say so
+("every 5.5 s": something on a timer). A session is set against the same
+game's earlier ones with what changed on the machine in between (the
+graphics driver, Windows), and copies as text. Record one with a button,
+or have every game recorded by itself while it is in front (off by
+default). It reads the kernel's events and its samples of the processors;
+the game's process is never opened.
+
+A session also fits on **a card to share**: its numbers, its pace over the
+session with a mark at each stutter, what the stutters were spent on and
+the machine's parts, saved as a PNG or copied to paste into a chat or a
+post. Nothing on it says whose machine it is. The report also gives the
+**energy** the processor and the graphics card drew while the game played,
+in watt-hours, from their own meters; the rest of the PC is not measured.
+
+**Sound dropouts** are listed as Windows' audio engine saw them: when, for
+how long, and what broke: a program's stream that was empty when the
+engine came for it, recorded sound a program did not take in time, or the
+sound device's own stream, which carries everyone's. Beside each are the
+programs that were playing then; a stutter says when sound dropped out
+with it, and a session counts them. A stream left running with nothing in
+it is told apart and not counted. The engine writes nothing while sound
+flows, so listening costs nothing, and no sound is recorded: only that it
+was missing.
 </details>
 
 <details>
@@ -254,6 +327,15 @@ BlueScreenView and WhoCrashed do: the one a parameter of the stop points
 into or the first on the stack that is not part of Windows, what it is,
 when it was built and whether it is still installed. The Overview names a
 program that keeps crashing.
+
+**Hardware errors** are in the list too, as the hardware reported them to
+Windows: the processor's machine checks, memory errors, PCI Express link
+errors with what is at the other end of the link (the graphics card, an
+NVMe drive), a disk's bad blocks, operations it had to do again or failed,
+drive resets, and file systems found corrupt. Each says whether it was
+corrected and whether the part is this PC's own, so an error on a mounted
+disk image, a USB stick or a disk no longer attached is not taken for one
+on the system drive; a stream of them is one line.
 
 **What changed** lists, day by day beside each day's crashes, the updates
 installed (and those that failed), drivers, programs installed and removed,
@@ -330,6 +412,11 @@ The lists save as CSV.
   cannot finish ending says what holds it (handles still open to it, a
   driver that strips the right to end it, Windows' protection).
 - **Leaks**: handle, memory and thread growth that keeps going is flagged.
+- **Video memory full**: when a graphics card's own memory is full and a
+  program has to keep part of what it wanted there in system memory (the
+  card reads that many times slower, and games stutter), a bar names the
+  program that is short and the one that holds the most of the rest; with
+  the window closed, a notification. It can be turned off in Settings.
 - **A program in many copies**: when one program runs 50 times over from the
   same starter (a script or a build gone wrong), a bar names the starter and
   ends them all at a click. Browsers and Windows' service hosts, many
@@ -356,10 +443,17 @@ The lists save as CSV.
   notifications, and the icon shows how busy the CPU is.
 - **Explorer's right-click menu** (optional): "Who is using this?" on files
   and folders, as LockHunter does, and "What fills this folder?" on folders
-  and drives.
+  and drives. Of a file Windows itself is asked: it names the programs that
+  have the file open or loaded (a library a program runs with counts), and
+  no program is opened to learn that. A folder is searched for among the
+  handles of every program but those you list under Skip, and anti-cheat
+  software.
 - **Several monitors**: called up during a full-screen game, the window
   opens on another monitor (Windows: on Linux the compositor places
   windows).
+- **Whose window is this?** (Windows): drag the target beside the views
+  onto any window and its process is selected. The window manager is
+  asked; no process is opened.
 - **Columns where you want them**: in every table, dragging a title moves
   its column, and the order and widths stay for next time. A table wider
   than the window scrolls sideways.
@@ -538,9 +632,11 @@ anabolic-cli ps --json                  # the same as JSON, for scripts
 | `services [FILTER]`, `service NAME` | Services, and one in full |
 | `ports`, `connections`, `startup` | Listening ports, connections, startup programs |
 | `boots` | How long the last boots took, and how the shutdown before each went |
-| `crashes` | What crashed, hung or was reset, and why (`--program`, `--serious`) |
+| `crashes` | What crashed, hung or was reset, the hardware's errors, and why (`--program`, `--serious`) |
+| `vms` | Virtual machines: whose vmmem is, what each holds, WSL's distributions with what keeps each running and its disk's file, Docker's containers with what each uses (`--all`, `--processes` for those in Linux, `--space` for what Docker keeps on disk; Windows) |
+| `awake` | What keeps this PC awake, what may wake it and what woke it (Windows) |
 | `autoruns` | Everything that starts by itself, with who signed it (`--look`, `--all`) |
-| `program NAME` | One program over the last days: processor time, memory and bytes moved per day (`--days`) |
+| `program NAME` | One program over the last days: processor time, memory, GPU memory and bytes moved per day (`--days`) |
 | `memmap PID` | A process' memory by kind, and its largest allocations (`--top`) |
 | `devices [FILTER]` | The devices and their drivers, the ones with a problem first (`--problems`, `--all`), or every USB device ever plugged in (`--usb`) |
 | `report` | A report of this PC to paste into a forum post, without names or serials |
@@ -551,6 +647,8 @@ anabolic-cli ps --json                  # the same as JSON, for scripts
 | `ping [ADDRESS]` | The connection's quality to the router, the internet and an address (`--seconds`, `--route`) |
 | `timer`, `interrupts` | The timer resolution and who asked for it; how each device interrupts (MSI or line-based) |
 | `profile PID` | Where a process spends its processor time, by function (`--seconds`) |
+| `session [PID \| NAME]`, `sessions [ID]` | Record a game's session and say what each stutter was spent on (`--seconds`); the sessions kept, or one in full (Windows) |
+| `stutters` | Frame rates, the latest stutters, driver timing and sound dropouts as they happen (`--seconds`) |
 | `space [PATH]` | What fills a drive or folder, as a tree (`--depth`, `--top`), or its largest files (`--files`) or file types (`--types`) |
 | `kill PID`, `suspend PID`, `resume PID`, `priority PID LEVEL` | Act on a process |
 | `service start\|stop\|restart\|pause\|continue NAME`, `service startup NAME TYPE` | Act on a service |
@@ -581,8 +679,8 @@ that is off is refused and says where to turn it on:
 
 | Kind | Tools |
 |---|---|
-| Read what the PC is doing (on by default) | overview, CPU, memory, disks, GPUs, temperatures, hardware, stutters, crashes, history, processes, connections, ports, DNS lookups, services, startup programs, what fills a drive, and more |
-| Turn kernel traces on for a while | who runs on each core, which files each disk serves, traffic per connection, frame times |
+| Read what the PC is doing (on by default) | overview, CPU, memory, disks, GPUs, temperatures, hardware, stutters, crashes and hardware errors, virtual machines, what keeps the PC awake, history, processes, connections, ports, DNS lookups, services, startup programs, what fills a drive, and more |
+| Turn kernel traces on for a while | who runs on each core, which files each disk serves, traffic per connection, frame times and sound dropouts, a game's session with what each stutter was spent on |
 | Look inside a process | handles, modules, thread stacks, wait chains |
 | Write memory dumps | small or full dumps (never of lsass, or on Linux of the keyrings) |
 | Record what processes do | Process Monitor style recordings, of a process, a name or the whole machine; on Linux, a process' system calls too |
@@ -600,7 +698,8 @@ session's compositor) and Anabolic itself are never acted on.
 
 The server also offers resources (`anabolic://overview`,
 `anabolic://process/{pid}` and others) and prompts for common questions
-("why is the PC slow", "why does my game stutter", "what happened at 14:32").
+("why is the PC slow", "why does my game stutter", "why does it not sleep",
+"what happened at 14:32").
 
 ### Without the window
 
@@ -708,6 +807,12 @@ beside it, in `windows/` and `linux/`.
 `installer/` holds the Windows installer: `dotnet build installer
 -p:ProductVersion=x.y.z -p:BinDir=<folder with anabolic.exe and
 THIRD-PARTY-NOTICES.html>` makes `anabolic.msi` with WiX.
+
+From 0.9.0 on, each release has the symbols of its Windows programs beside
+it, `anabolic-…-windows-x64-symbols.zip` (`anabolic.pdb` and
+`anabolic_cli.pdb`: names and line numbers). A debugger given them names
+the frames in a crash dump of that release, and the `anabolic.exe+0x…`
+addresses in `stalls.log`. Nothing that runs needs them.
 
 ## Contributing
 

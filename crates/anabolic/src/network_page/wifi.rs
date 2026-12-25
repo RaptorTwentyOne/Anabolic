@@ -40,7 +40,7 @@ impl WifiView {
                 .name("wifi".into())
                 .spawn(move || {
                     let _ = tx.send(anabolic_core::wifi::read());
-                    ctx.request_repaint();
+                    crate::repaint(&ctx);
                 })
                 .is_ok()
             {

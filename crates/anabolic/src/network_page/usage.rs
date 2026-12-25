@@ -43,7 +43,7 @@ impl UsageView {
             .name("data-usage".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::datausage::read(days));
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             })
             .is_ok()
         {

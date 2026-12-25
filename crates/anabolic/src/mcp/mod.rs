@@ -29,6 +29,7 @@ mod tools_network;
 mod tools_process;
 mod tools_profile;
 mod tools_services;
+mod tools_sessions;
 mod tools_space;
 mod tools_system;
 

@@ -7,7 +7,10 @@
 //! rate and frame times, every stutter with what else happened at that
 //! moment, and the drivers that hold the processors in interrupts and DPCs.
 //! All of it from ETW: present events the graphics runtime writes and the
-//! kernel's DPC/ISR timing. No game is opened or touched.
+//! kernel's DPC/ISR timing. No game is opened or touched. Beside what
+//! happens now it keeps sessions: one program's frames from start to end
+//! (see `sessions_view`). Sound that dropped out is listed with the
+//! stutters, as Windows' audio engine saw it.
 //!
 //! On Linux nothing reports frames system-wide; the page times interrupt
 //! handlers and softirqs (Linux's DPCs) from the kernel's tracepoints.
@@ -16,6 +19,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use anabolic_core::audio::{AudioStats, Dropout};
 use anabolic_core::frames::{FrameStats, ProcessFrames, Stutter};
 use anabolic_core::latency::{DriverLatency, Kind, LatencySpike, LatencyStats};
 use anabolic_core::timer::{TimerResolution, words as timer_words};
@@ -32,6 +36,10 @@ use crate::{fmt, theme, widgets};
 const MOMENTS: usize = 600;
 /// Stutters listed, newest first.
 const STUTTERS_SHOWN: usize = 40;
+/// Sound dropouts listed, newest first.
+const DROPOUTS_SHOWN: usize = 30;
+/// A dropout this close to a late frame came with it.
+const WITH_A_STUTTER: Duration = Duration::from_millis(500);
 /// Drivers listed, worst first.
 const DRIVERS_SHOWN: usize = 24;
 
@@ -41,9 +49,9 @@ const DRIVERS_SHOWN: usize = 24;
 mod words {
     pub const INTRO: &str = "From the events the graphics runtime and the kernel write; no game \
                              is opened or touched.";
-    pub const WATCH: &str = "Stutters are caught while you play with Anabolic in the background \
-                             or the notification area; look here afterwards. Costs about 0.2 % \
-                             of one processor.";
+    pub const WATCH: &str = "Stutters and sound dropouts are caught while you play with \
+                             Anabolic in the background or the notification area; look here \
+                             afterwards. Costs about 0.2 % of one processor.";
     pub const SECTION: &str = "Drivers holding the processors";
     pub const WHAT: &str = "Interrupts (ISR) and deferred calls (DPC) run ahead of every \
                             program, games included; while one runs, its processor does nothing \
@@ -86,8 +94,21 @@ struct Moment {
     spilling: Vec<(u32, Arc<str>, u64)>,
 }
 
+/// What the page shows: what is drawn now, or the sessions kept.
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Showing {
+    #[default]
+    Now,
+    Sessions,
+}
+
 #[derive(Default)]
 pub struct StuttersPage {
+    #[cfg(windows)]
+    pub showing: Showing,
+    #[cfg(windows)]
+    pub sessions: crate::sessions_view::SessionsView,
     /// The program whose frame times are drawn.
     pub selected: Option<u32>,
     moments: VecDeque<Moment>,
@@ -105,7 +126,7 @@ impl StuttersPage {
             .name("timer-resolution".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::timer::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.timer_reading = Some(rx);
@@ -226,7 +247,13 @@ fn display(p: &ProcessFrames) -> String {
     }
 }
 
-fn programs(ui: &mut Ui, page: &mut StuttersPage, frames: &FrameStats) {
+fn programs(
+    ui: &mut Ui,
+    page: &mut StuttersPage,
+    frames: &FrameStats,
+    recording: bool,
+    out: &mut Vec<UiCmd>,
+) {
     widgets::section(ui, "Programs drawing frames");
     if frames.processes.is_empty() {
         caption(
@@ -312,29 +339,70 @@ fn programs(ui: &mut Ui, page: &mut StuttersPage, frames: &FrameStats) {
         .or(frames.processes.first());
     if let Some(p) = shown {
         ui.add_space(8.0);
-        frame_graph(ui, p, frames);
+        frame_graph(ui, p, frames, recording, out);
     }
 }
 
 /// The last frames of one program, one bar each; stutters in red, the
 /// monitor's refresh interval as a line.
-fn frame_graph(ui: &mut Ui, p: &ProcessFrames, frames: &FrameStats) {
+fn frame_graph(
+    ui: &mut Ui,
+    p: &ProcessFrames,
+    frames: &FrameStats,
+    recording: bool,
+    out: &mut Vec<UiCmd>,
+) {
     let refresh = p.window.as_ref().map(|w| w.refresh_hz).filter(|&hz| hz > 0);
     let interval = refresh.map(|hz| 1000.0 / hz as f32);
-    caption(
-        ui,
-        format!(
-            "{}: the last {} frames{}  ·  taller is slower; red ones are stutters",
-            p.name,
-            p.frame_times.len(),
-            match (refresh, interval) {
-                (Some(hz), Some(i)) =>
-                    format!("  ·  its display refreshes every {i:.1} ms ({hz} Hz)"),
-                _ => String::new(),
-            }
-        ),
+    let about = format!(
+        "{}: the last {} frames{}  ·  taller is slower; red ones are stutters",
+        p.name,
+        p.frame_times.len(),
+        match (refresh, interval) {
+            (Some(hz), Some(i)) => format!("  ·  its display refreshes every {i:.1} ms ({hz} Hz)"),
+            _ => String::new(),
+        }
     );
     let width = ui.available_width().min(1400.0);
+    // The button first, from the right: the words take what is left.
+    ui.allocate_ui_with_layout(
+        vec2(width, 22.0),
+        egui::Layout::right_to_left(Align::Center),
+        |ui| {
+            #[cfg(windows)]
+            if ui
+                .add_enabled(
+                    !recording,
+                    egui::Button::new(widgets::icon_text(
+                        ui,
+                        theme::icon::RECORD,
+                        "Record a session",
+                    )),
+                )
+                .on_hover_text(format!(
+                    "Records {} from now until you press Stop or it exits: its pace, every \
+                     stutter and what each was spent on. Kept under Sessions.",
+                    p.name
+                ))
+                .on_disabled_hover_text("A session is being recorded; stop it first.")
+                .clicked()
+            {
+                out.push(UiCmd::RecordSession(p.pid));
+            }
+            #[cfg(not(windows))]
+            let _ = (recording, &out);
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(about)
+                            .size(theme::META)
+                            .color(theme::TEXT_WEAK),
+                    )
+                    .truncate(),
+                );
+            });
+        },
+    );
     let (rect, response) = ui.allocate_exact_size(vec2(width, 150.0), Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 2.0, theme::BG);
@@ -426,9 +494,46 @@ fn spikes_during<'a>(s: &Stutter, spikes: &'a [LatencySpike]) -> Vec<&'a Latency
     found
 }
 
+/// The sound that dropped out while the late frame was due or within half
+/// a second of it, the longest first. A recording's trouble is left out.
+fn sound_during<'a>(s: &Stutter, dropouts: &'a [Dropout]) -> Option<&'a Dropout> {
+    let from = s.at - Duration::from_secs_f32(s.frame_ms / 1000.0) - WITH_A_STUTTER;
+    let to = s.at + WITH_A_STUTTER;
+    dropouts
+        .iter()
+        .filter(|d| !d.capture && d.at >= from && d.at <= to)
+        .max_by(|a, b| a.ms.unwrap_or(0.0).total_cmp(&b.ms.unwrap_or(0.0)))
+}
+
+/// How long a dropout went on, as far as Windows said.
+fn lasted(d: &Dropout) -> Option<String> {
+    let length = d.ms?;
+    Some(if d.more {
+        format!("over {}", ms(length))
+    } else {
+        ms(length)
+    })
+}
+
 /// What else was going on when a stutter happened, in a line.
-fn explain(s: &Stutter, page: &StuttersPage, latency: Option<&LatencyStats>) -> String {
+fn explain(
+    s: &Stutter,
+    page: &StuttersPage,
+    latency: Option<&LatencyStats>,
+    audio: Option<&AudioStats>,
+) -> String {
     let mut parts = Vec::new();
+    // Known while a session is recorded: what ran while the frame was late.
+    if let Some(evidence) = &s.evidence {
+        parts.push(evidence.cause().sentence());
+    }
+    // Heard as well as seen: more than the drawing was held up.
+    if let Some(d) = audio.and_then(|a| sound_during(s, &a.dropouts)) {
+        parts.push(match lasted(d) {
+            Some(length) => format!("sound dropped out for {length}"),
+            None => "sound dropped out".to_string(),
+        });
+    }
     if let Some(l) = latency {
         for x in spikes_during(s, &l.spikes) {
             parts.push(format!(
@@ -496,7 +601,13 @@ fn explain(s: &Stutter, page: &StuttersPage, latency: Option<&LatencyStats>) -> 
     parts.join("  ·  ")
 }
 
-fn stutters(ui: &mut Ui, page: &StuttersPage, frames: &FrameStats, latency: Option<&LatencyStats>) {
+fn stutters(
+    ui: &mut Ui,
+    page: &StuttersPage,
+    frames: &FrameStats,
+    latency: Option<&LatencyStats>,
+    audio: Option<&AudioStats>,
+) {
     widgets::section(ui, "Stutters");
     if frames.stutters.is_empty() {
         caption(
@@ -508,9 +619,10 @@ fn stutters(ui: &mut Ui, page: &StuttersPage, frames: &FrameStats, latency: Opti
     }
     caption(
         ui,
-        "Newest first. Beside each, what else happened then: a driver that held a processor \
-         over a millisecond while the frame was due, processes that started, and the busiest \
-         ones in that refresh.",
+        "Newest first. Beside each, what else happened then: sound that dropped out, a driver \
+         that held a processor over a millisecond while the frame was due, processes that \
+         started, and the busiest ones in that refresh. While a session is recorded, what the \
+         frame was spent on comes first.",
     );
     let columns: [(&str, f32, Align); 5] = [
         ("Time", 100.0, Align::Min),
@@ -527,7 +639,7 @@ fn stutters(ui: &mut Ui, page: &StuttersPage, frames: &FrameStats, latency: Opti
         .take(STUTTERS_SHOWN)
         .enumerate()
     {
-        let why = explain(s, page, latency);
+        let why = explain(s, page, latency, audio);
         widgets::row(ui, i, |ui| {
             widgets::text(
                 ui,
@@ -551,6 +663,133 @@ fn stutters(ui: &mut Ui, page: &StuttersPage, frames: &FrameStats, latency: Opti
             widgets::cell(ui, columns[4].1, Align::Min, |ui| {
                 ui.add(Label::new(RichText::new(&why).color(theme::TEXT_WEAK)).truncate())
                     .on_hover_text(&why);
+            });
+        });
+    }
+}
+
+/// The programs a dropout is set beside, in a few words.
+fn beside(d: &Dropout) -> String {
+    if d.programs.is_empty() {
+        return if d.capture {
+            "no program was listed as recording".to_string()
+        } else {
+            "no program was listed as playing".to_string()
+        };
+    }
+    let names = d
+        .programs
+        .iter()
+        .map(|(_, name)| &**name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if d.capture {
+        format!("recording: {names}")
+    } else {
+        names
+    }
+}
+
+/// What is known beside the dropouts themselves: who plays now, and what
+/// was heard but is not counted.
+fn sound_asides(audio: &AudioStats) -> Vec<String> {
+    let mut asides = Vec::new();
+    if !audio.playing.is_empty() {
+        asides.push(format!(
+            "Playing now: {}",
+            audio
+                .playing
+                .iter()
+                .map(|name| &**name)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    match audio.idle_streams {
+        0 => {}
+        1 => asides.push("1 stream is left running unused, which is no dropout".into()),
+        n => asides.push(format!(
+            "{n} streams are left running unused, which is no dropout"
+        )),
+    }
+    if audio.at_an_edge > 0 {
+        asides.push(format!(
+            "{} not counted: a program began or stopped playing just then",
+            audio.at_an_edge
+        ));
+    }
+    if audio.lost_events > 0 {
+        asides.push(format!("{} events were lost", audio.lost_events));
+    }
+    asides
+}
+
+fn sound(ui: &mut Ui, audio: Option<&AudioStats>, error: Option<&str>) {
+    let Some(audio) = audio else {
+        widgets::section(ui, "Sound dropouts");
+        caption(
+            ui,
+            match error {
+                Some(e) => format!("Not listened for: {e}"),
+                None => "Starting to listen…".to_string(),
+            },
+        );
+        return;
+    };
+    let title = match audio.count {
+        0 => "Sound dropouts".to_string(),
+        n => format!("Sound dropouts ({n})"),
+    };
+    widgets::section(ui, &title);
+    caption(
+        ui,
+        if audio.dropouts.is_empty() {
+            "None so far. Windows' audio engine says when a program's sound was not there in \
+             time, when recorded sound was not taken in time, and when the sound device's own \
+             stream broke."
+        } else {
+            "Newest first, as Windows' audio engine saw them. It says which stream ran dry, not \
+             whose it was: beside each are the programs that were playing then."
+        },
+    );
+    let asides = sound_asides(audio);
+    if !asides.is_empty() {
+        caption(ui, asides.join("  ·  "));
+    }
+    if audio.dropouts.is_empty() {
+        return;
+    }
+    let columns: [(&str, f32, Align); 4] = [
+        ("Time", 100.0, Align::Min),
+        ("Lasted", 80.0, Align::Max),
+        ("What Windows saw", 400.0, Align::Min),
+        ("Playing then", 530.0, Align::Min),
+    ];
+    widgets::header(ui, &columns);
+    for (i, d) in audio.dropouts.iter().rev().take(DROPOUTS_SHOWN).enumerate() {
+        let who = beside(d);
+        widgets::row(ui, i, |ui| {
+            widgets::text(
+                ui,
+                columns[0].1,
+                Align::Min,
+                RichText::new(fmt::clock(d.at, true)).color(theme::TEXT_WEAK),
+            );
+            widgets::text(
+                ui,
+                columns[1].1,
+                Align::Max,
+                match lasted(d) {
+                    Some(length) => RichText::new(length).color(theme::BAD),
+                    None => RichText::new("—").color(theme::TEXT_WEAK),
+                },
+            );
+            widgets::cell(ui, columns[2].1, Align::Min, |ui| {
+                ui.add(Label::new(d.what).truncate()).on_hover_text(d.what);
+            });
+            widgets::cell(ui, columns[3].1, Align::Min, |ui| {
+                ui.add(Label::new(RichText::new(&who).color(theme::TEXT_WEAK)).truncate())
+                    .on_hover_text(&who);
             });
         });
     }
@@ -925,6 +1164,7 @@ pub fn show(
     snap: &Snapshot,
     elevated: bool,
     watching: &mut bool,
+    #[cfg_attr(not(windows), allow(unused_variables))] record: &mut bool,
     relaunching: bool,
     out: &mut Vec<UiCmd>,
 ) {
@@ -944,6 +1184,44 @@ pub fn show(
         interrupts_only(ui, snap, relaunching, out);
         return;
     }
+    #[cfg(windows)]
+    {
+        ui.horizontal(|ui| {
+            for (showing, label, about) in [
+                (
+                    Showing::Now,
+                    "Now",
+                    "What draws frames right now, and the stutters as they happen",
+                ),
+                (
+                    Showing::Sessions,
+                    "Sessions",
+                    "Recordings kept: a game's pace and stutters from start to end, with what \
+                     each stutter was spent on",
+                ),
+            ] {
+                if ui
+                    .selectable_label(page.showing == showing, label)
+                    .on_hover_text(about)
+                    .clicked()
+                {
+                    page.showing = showing;
+                    if showing == Showing::Sessions {
+                        page.sessions.read_again();
+                    }
+                }
+            }
+        });
+        ui.add_space(4.0);
+        if let Some(live) = &snap.system.session {
+            crate::sessions_view::live_strip(ui, live, out);
+            ui.add_space(6.0);
+        }
+        if page.showing == Showing::Sessions {
+            crate::sessions_view::show(ui, &mut page.sessions, record, elevated, out);
+            return;
+        }
+    }
     let error = snap
         .system
         .frame_trace_error
@@ -954,8 +1232,8 @@ pub fn show(
             ui.label(widgets::icon(theme::icon::LOCK, 13.0).color(theme::ELEVATED_TEXT));
             ui.label(
                 RichText::new(
-                    "Frame times and driver timing come from kernel tracing, which needs \
-                     Anabolic running as administrator.",
+                    "Frame times, sound dropouts and driver timing come from kernel tracing, \
+                     which needs Anabolic running as administrator.",
                 )
                 .color(theme::ELEVATED_TEXT),
             );
@@ -979,12 +1257,20 @@ pub fn show(
         return;
     };
     let latency = snap.system.latency.clone();
+    let audio = snap.system.audio.clone();
+    let recording = snap.system.session.is_some();
     ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            programs(ui, page, &frames);
+            programs(ui, page, &frames, recording, out);
             ui.add_space(14.0);
-            stutters(ui, page, &frames, latency.as_deref());
+            stutters(ui, page, &frames, latency.as_deref(), audio.as_deref());
+            ui.add_space(14.0);
+            sound(
+                ui,
+                audio.as_deref(),
+                snap.system.audio_trace_error.as_deref(),
+            );
             ui.add_space(14.0);
             match &latency {
                 Some(l) => drivers(ui, l, out),
@@ -1003,6 +1289,85 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     #[test]
+    fn sound_that_dropped_out_is_set_beside_the_late_frame() {
+        use anabolic_core::audio::DropoutKind;
+        let at = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        // A frame of 200 ms that ended at `at`.
+        let s = Stutter {
+            pid: 1,
+            name: "game.exe".into(),
+            at,
+            frame_ms: 200.0,
+            typical_ms: 7.0,
+            end_ticks: 0,
+            presenter: 0,
+            chain: 0,
+            evidence: None,
+        };
+        let dropout = |ms_before: i64, ms: Option<f32>, capture: bool| Dropout {
+            at: if ms_before >= 0 {
+                at - Duration::from_millis(ms_before as u64)
+            } else {
+                at + Duration::from_millis(-ms_before as u64)
+            },
+            ticks: 0,
+            kind: DropoutKind::ProgramLate,
+            capture,
+            ms,
+            more: false,
+            what: "A program's stream was empty when the engine came",
+            programs: vec![(1, "game.exe".into()), (2, "chat.exe".into())],
+        };
+        let dropouts = [
+            // A second before the frame began: another matter.
+            dropout(1_200, Some(900.0), false),
+            // While it was being drawn, and just after it.
+            dropout(150, Some(40.0), false),
+            dropout(-400, Some(230.0), false),
+            // A recording's trouble is not the game's sound.
+            dropout(100, Some(500.0), true),
+            // A second after.
+            dropout(-1_000, Some(800.0), false),
+        ];
+        let found = sound_during(&s, &dropouts).expect("one came with it");
+        assert_eq!(found.ms, Some(230.0));
+        assert!(sound_during(&s, &dropouts[..1]).is_none());
+        assert!(sound_during(&s, &dropouts[3..]).is_none());
+
+        assert_eq!(lasted(&dropouts[1]).as_deref(), Some("40.0 ms"));
+        assert_eq!(lasted(&dropout(0, None, false)), None);
+        let long = Dropout {
+            more: true,
+            ..dropout(0, Some(2000.0), false)
+        };
+        assert_eq!(lasted(&long).as_deref(), Some("over 2000 ms"));
+
+        assert_eq!(beside(&dropouts[1]), "game.exe, chat.exe");
+        assert_eq!(beside(&dropouts[3]), "recording: game.exe, chat.exe");
+        let nobody = Dropout {
+            programs: Vec::new(),
+            ..dropout(0, None, false)
+        };
+        assert_eq!(beside(&nobody), "no program was listed as playing");
+
+        let stats = AudioStats {
+            playing: vec!["game.exe".into(), "chat.exe".into()],
+            idle_streams: 2,
+            at_an_edge: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            sound_asides(&stats),
+            [
+                "Playing now: game.exe, chat.exe",
+                "2 streams are left running unused, which is no dropout",
+                "1 not counted: a program began or stopped playing just then",
+            ]
+        );
+        assert!(sound_asides(&AudioStats::default()).is_empty());
+    }
+
+    #[test]
     fn spikes_line_up_with_the_late_frame() {
         let at = UNIX_EPOCH + Duration::from_secs(1_000_000);
         let s = Stutter {
@@ -1011,6 +1376,10 @@ mod tests {
             at,
             frame_ms: 40.0,
             typical_ms: 7.0,
+            end_ticks: 0,
+            presenter: 0,
+            chain: 0,
+            evidence: None,
         };
         let spike = |ms_before: u64, us: f32| LatencySpike {
             at: at - Duration::from_millis(ms_before),

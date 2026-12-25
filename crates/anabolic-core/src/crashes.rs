@@ -48,6 +48,130 @@ pub struct Crash {
     /// What the kernel dump of a stop error, or of a problem Windows
     /// recovered from, says; the driver it blames is in `module`.
     pub kernel: Option<Box<KernelFacts>>,
+    /// For a hardware error: the part of the machine it is about.
+    pub hardware: Option<Hardware>,
+    /// How many events this line stands for, when it stands for a burst
+    /// of them; 0 for one.
+    pub burst: u32,
+}
+
+impl Crash {
+    /// How many events this line stands for.
+    pub fn times(&self) -> u32 {
+        self.burst.max(1)
+    }
+
+    /// Bad enough to show first: the program or the system went away, or
+    /// a part of the machine itself lost something for good.
+    pub fn serious(&self) -> bool {
+        self.kind.serious() || self.hardware.is_some_and(|h| h.lost())
+    }
+}
+
+/// What a hardware error record is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hardware {
+    pub part: Part,
+    pub fault: Fault,
+    /// Whether the part is the machine's own: a disk built into it, not a
+    /// virtual disk, a mounted image or a USB stick. None where that
+    /// cannot be told any more (the disk is not attached now).
+    pub own: Option<bool>,
+    /// It was corrected, or the work was done again and went through: a
+    /// sign that something runs at its limit, not a loss.
+    pub corrected: bool,
+}
+
+impl Hardware {
+    /// The machine's own hardware, and not corrected.
+    pub fn lost(&self) -> bool {
+        !self.corrected && self.own == Some(true)
+    }
+
+    /// What happened, in a few words.
+    pub fn cause(&self) -> String {
+        // A disk's fault says how it ended; the hardware's own reports
+        // come both ways.
+        let outcome = match self.fault {
+            Fault::MachineCheck | Fault::Memory | Fault::Link | Fault::Other => {
+                if self.corrected {
+                    ", corrected"
+                } else {
+                    ", not corrected"
+                }
+            }
+            _ => "",
+        };
+        format!("{}{outcome}", self.fault.label())
+    }
+}
+
+/// What went wrong in a hardware error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Fault {
+    /// A place on a disk could not be read.
+    BadBlock,
+    /// A disk's driver found a controller error.
+    Controller,
+    /// An error while memory pages were read from a disk or written to it.
+    Paging,
+    /// An operation was done again after it failed or took too long.
+    Retried,
+    /// An operation failed with a hardware error.
+    Failed,
+    /// A drive gave no answer in time and was reset.
+    Reset,
+    /// A file system was found corrupt.
+    Corrupt,
+    /// The processor's machine check.
+    MachineCheck,
+    Memory,
+    /// A transfer on a PCI Express link.
+    Link,
+    Other,
+}
+
+impl Fault {
+    pub fn label(self) -> &'static str {
+        match self {
+            Fault::BadBlock => "Bad block",
+            Fault::Controller => "Controller error",
+            Fault::Paging => "Error while paging",
+            Fault::Retried => "Operation done again",
+            Fault::Failed => "Operation failed",
+            Fault::Reset => "Drive reset",
+            Fault::Corrupt => "File system corrupt",
+            Fault::MachineCheck => "Machine check",
+            Fault::Memory => "Memory error",
+            Fault::Link => "PCI Express link error",
+            Fault::Other => "Hardware error",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Part {
+    Processor,
+    Memory,
+    /// A device on PCI Express, or the link to it.
+    PciExpress,
+    Disk,
+    /// A volume's file system.
+    FileSystem,
+    Other,
+}
+
+impl Part {
+    pub fn label(self) -> &'static str {
+        match self {
+            Part::Processor => "processor",
+            Part::Memory => "memory",
+            Part::PciExpress => "PCI Express",
+            Part::Disk => "disk",
+            Part::FileSystem => "file system",
+            Part::Other => "hardware",
+        }
+    }
 }
 
 /// What a kernel dump says, besides the code and the driver to blame.
@@ -140,6 +264,10 @@ pub enum CrashKind {
     /// The graphics driver logged an error on the GPU (NVIDIA's Xid
     /// errors); a burst of them is one.
     GpuError,
+    /// The machine's hardware reported an error (the processor, memory, a
+    /// PCI Express link), a disk did, or a file system was found corrupt;
+    /// a burst of them is one.
+    Hardware,
     /// The whole system stopped (a blue screen).
     StopError,
 }
@@ -153,6 +281,7 @@ impl CrashKind {
             CrashKind::Leak => "Thought to leak",
             CrashKind::DriverReset => "Driver reset",
             CrashKind::GpuError => "GPU error",
+            CrashKind::Hardware => "Hardware error",
             CrashKind::StopError => "Stop error",
         }
     }
@@ -295,6 +424,9 @@ pub fn signal_name(signal: u32) -> Option<&'static str> {
 
 /// A crash's cause in words: the exception or signal, or its code.
 pub fn cause(c: &Crash) -> Option<String> {
+    if let Some(h) = c.hardware {
+        return Some(h.cause());
+    }
     let code = c.code?;
     // Its detail says it: the code is the driver's event id.
     if c.kind == CrashKind::GpuError {
@@ -365,7 +497,7 @@ pub fn groups(crashes: &[Crash]) -> Vec<Group> {
         }
         g.items.push(i);
         g.latest = g.latest.max(c.at);
-        g.serious += usize::from(c.kind.serious());
+        g.serious += usize::from(c.serious());
     }
     for g in &mut groups {
         g.items.sort_by_key(|&i| std::cmp::Reverse(crashes[i].at));

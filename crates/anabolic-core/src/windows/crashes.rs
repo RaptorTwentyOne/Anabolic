@@ -23,7 +23,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Mutex;
+use std::time::{Instant, SystemTime};
 
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RegGetValueW};
 use windows::core::w;
@@ -36,9 +37,63 @@ use crate::util::from_wide;
 const SECOND: i64 = 10_000_000;
 const HOUR: i64 = 3600 * SECOND;
 
+/// A file as it was when it was read: its size and its last change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn new(m: &std::fs::Metadata) -> Self {
+        Self {
+            len: m.len(),
+            modified: m.modified().ok(),
+        }
+    }
+
+    fn of(path: &Path) -> Option<Self> {
+        std::fs::metadata(path).ok().map(|m| Self::new(&m))
+    }
+}
+
+/// What the files said the last time they were read. Reports and dumps are
+/// written once, a machine keeps hundreds of them (megabytes together), and
+/// the list is asked for again every few minutes while the window is up:
+/// only a file that is new or has changed is read.
+#[derive(Default)]
+struct Kept {
+    /// By report folder; None for a Report.wer that is no report.
+    reports: HashMap<PathBuf, (Stamp, Option<Report>)>,
+    /// By the dump's path in lower case; one that could not be read is not
+    /// tried again until it changes.
+    dumps: HashMap<String, (Stamp, Result<KernelDump, String>)>,
+    /// Files read in this pass.
+    files_read: u32,
+}
+
+static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+
 pub fn read() -> Result<Crashes, String> {
+    // Taken out for the read: another read meanwhile starts from nothing
+    // and reads the files itself.
+    let mut kept = KEPT
+        .lock()
+        .ok()
+        .and_then(|mut k| k.take())
+        .unwrap_or_default();
+    let crashes = read_with(&mut kept);
+    if let Ok(mut k) = KEPT.lock() {
+        *k = Some(kept);
+    }
+    crashes
+}
+
+fn read_with(kept: &mut Kept) -> Result<Crashes, String> {
     let started = Instant::now();
-    let list = "<QueryList><Query Id='0'>\
+    kept.files_read = 0;
+    let list = format!(
+        "<QueryList><Query Id='0'>\
         <Select Path='Application'>*[System[\
         (Provider[@Name='Application Error'] and EventID=1000) or \
         (Provider[@Name='Application Hang'] and EventID=1002) or \
@@ -47,17 +102,27 @@ pub fn read() -> Result<Crashes, String> {
         <Select Path='System'>*[System[\
         (Provider[@Name='Display'] and EventID=4101) or \
         (Provider[@Name='nvlddmkm'] and (EventID=13 or EventID=153)) or \
-        (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001)]]</Select>\
-        </Query></QueryList>";
-    let events = query(list)?;
+        (Provider[@Name='Microsoft-Windows-WER-SystemErrorReporting'] and EventID=1001) or \
+        {}]]</Select>\
+        </Query></QueryList>",
+        crate::hwerrors::SELECT
+    );
+    let events = query(&list)?;
     let mut notes = Vec::new();
-    let reports = reports(&mut notes);
+    let reports = reports(&mut notes, kept);
     let dumps = local_dumps();
     let since = oldest("Application");
     let mut crashes = assemble(&events, &reports, &dumps, since);
-    kernel_dumps(&mut crashes, &mut notes);
+    kernel_dumps(&mut crashes, &mut notes, kept);
+    // What the hardware reported, said by what the machine has now.
+    let mut machine = crate::hwerrors::Now::new();
+    crashes.extend(
+        events
+            .iter()
+            .filter_map(|e| crate::hwerrors::crash(e, &mut machine)),
+    );
     crashes.sort_by_key(|c| std::cmp::Reverse(c.at));
-    gpu_bursts(&mut crashes);
+    bursts(&mut crashes);
     // Error Reporting keeps reports from before the log's start: the
     // records reach back to the older of the two.
     let since = match (since, crashes.last().map(|c| c.at)) {
@@ -87,44 +152,56 @@ fn gpu_error_words(id: u32) -> &'static str {
     }
 }
 
-/// GPU errors closer together than this are one burst.
+/// Errors of one kind from one part closer together than this are one
+/// burst.
 const BURST_GAP: i64 = 15 * 60 * SECOND;
 
-/// A driver's GPU errors come by the dozen: each burst becomes one, the
-/// newest, saying how many there were and over how long. `crashes` is
-/// newest first.
-fn gpu_bursts(crashes: &mut Vec<Crash>) {
+/// A driver's GPU errors come by the dozen, a disk's by the hundred: each
+/// burst (the same error from the same part, no more than [`BURST_GAP`]
+/// apart) becomes one, the newest, saying how many there were and over how
+/// long. `crashes` is newest first.
+fn bursts(crashes: &mut Vec<Crash>) {
     // (its place in `out`, the oldest time in it, how many)
     type Burst = (usize, i64, u32);
-    fn finish(out: &mut [Crash], burst: Option<Burst>) {
-        if let Some((at, oldest, n)) = burst
-            && n > 1
-        {
+    fn finish(out: &mut [Crash], (at, oldest, n): Burst) {
+        if n > 1 {
             let c = &mut out[at];
             let minutes = ((c.at - oldest) / (60 * SECOND)).max(1);
+            // A stream that never pauses for a quarter of an hour goes on
+            // for days.
+            let over = match minutes {
+                ..120 => format!("{minutes} min"),
+                120..2880 => format!("{} h", minutes / 60),
+                _ => format!("{} days", minutes / 1440),
+            };
             let base = c.detail.take().unwrap_or_default();
-            c.detail = Some(format!("{n} errors over {minutes} min. {base}"));
+            c.detail = Some(format!("{n} errors over {over}. {base}"));
+            c.burst = n;
         }
     }
     let mut out: Vec<Crash> = Vec::with_capacity(crashes.len());
-    let mut open: Option<Burst> = None;
+    let mut open: HashMap<(CrashKind, String, Option<u32>), Burst> = HashMap::new();
     for c in crashes.drain(..) {
-        if c.kind == CrashKind::GpuError
-            && let Some((at, oldest, n)) = open.as_mut()
-            && out[*at].program == c.program
+        if !matches!(c.kind, CrashKind::GpuError | CrashKind::Hardware) {
+            out.push(c);
+            continue;
+        }
+        let key = (c.kind, c.program.clone(), c.code);
+        if let Some((_, oldest, n)) = open.get_mut(&key)
             && *oldest - c.at <= BURST_GAP
         {
             *oldest = c.at;
             *n += 1;
             continue;
         }
-        if c.kind == CrashKind::GpuError {
-            finish(&mut out, open.take());
-            open = Some((out.len(), c.at, 1));
+        if let Some(done) = open.insert(key, (out.len(), c.at, 1)) {
+            finish(&mut out, done);
         }
         out.push(c);
     }
-    finish(&mut out, open);
+    for burst in open.into_values() {
+        finish(&mut out, burst);
+    }
     *crashes = out;
 }
 
@@ -201,51 +278,88 @@ pub(crate) fn parse_report(text: &str, folder: &Path) -> Option<Report> {
 
 /// Every report in Error Reporting's folders, the machine's and this
 /// user's.
-fn reports(notes: &mut Vec<String>) -> Vec<Report> {
+fn reports(notes: &mut Vec<String>, kept: &mut Kept) -> Vec<Report> {
     let mut roots = vec![PathBuf::from(r"C:\ProgramData\Microsoft\Windows\WER")];
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         roots.push(PathBuf::from(local).join(r"Microsoft\Windows\WER"));
     }
+    let dirs: Vec<PathBuf> = roots
+        .iter()
+        .flat_map(|root| ["ReportArchive", "ReportQueue"].map(|sub| root.join(sub)))
+        .collect();
+    reports_in(&dirs, notes, kept)
+}
+
+/// The reports in these folders of report folders. One whose Report.wer is
+/// as it was the last time comes from `kept`; a folder is still listed each
+/// time, for the file's size and date and for a dump beside it.
+fn reports_in(dirs: &[PathBuf], notes: &mut Vec<String>, kept: &mut Kept) -> Vec<Report> {
+    let mut before = std::mem::take(&mut kept.reports);
     let mut out = Vec::new();
-    for root in roots {
-        for sub in ["ReportArchive", "ReportQueue"] {
-            let dir = root.join(sub);
-            let entries = match std::fs::read_dir(&dir) {
-                Ok(e) => e,
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    let note = "Error Reporting's machine-wide reports need administrator \
-                                rights; older crashes may be missing."
-                        .to_string();
-                    if !notes.contains(&note) {
-                        notes.push(note);
-                    }
-                    continue;
+    for dir in dirs {
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let note = "Error Reporting's machine-wide reports need administrator \
+                            rights; older crashes may be missing."
+                    .to_string();
+                if !notes.contains(&note) {
+                    notes.push(note);
                 }
-                Err(_) => continue,
+                continue;
+            }
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let folder = entry.path();
+            let file = folder.join("Report.wer");
+            let mut stamp = None;
+            let mut dump = None;
+            match std::fs::read_dir(&folder) {
+                Ok(files) => {
+                    for f in files.flatten() {
+                        let path = f.path();
+                        if f.file_name().eq_ignore_ascii_case("Report.wer") {
+                            stamp = f.metadata().ok().map(|m| Stamp::new(&m));
+                        } else if dump.is_none()
+                            && path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| ["dmp", "mdmp", "hdmp"].contains(&e))
+                        {
+                            dump = Some(path);
+                        }
+                    }
+                }
+                // Not to be listed, yet its report may be readable.
+                Err(_) => stamp = Stamp::of(&file),
+            }
+            let Some(stamp) = stamp else {
+                continue;
             };
-            for entry in entries.flatten() {
-                let folder = entry.path();
-                let Ok(bytes) = std::fs::read(folder.join("Report.wer")) else {
-                    continue;
-                };
-                let units: Vec<u16> = bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|b| u16::from_le_bytes(*b))
-                    .collect();
-                let Some(mut r) = parse_report(&String::from_utf16_lossy(&units), &folder) else {
-                    continue;
-                };
-                r.dump = std::fs::read_dir(&folder).ok().and_then(|files| {
-                    files.flatten().map(|f| f.path()).find(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| ["dmp", "mdmp", "hdmp"].contains(&e))
-                    })
-                });
+            let report = match before.remove(&folder) {
+                Some((was, report)) if was == stamp => report,
+                _ => {
+                    let Ok(bytes) = std::fs::read(&file) else {
+                        continue;
+                    };
+                    kept.files_read += 1;
+                    let units: Vec<u16> = bytes
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|b| u16::from_le_bytes(*b))
+                        .collect();
+                    parse_report(&String::from_utf16_lossy(&units), &folder)
+                }
+            };
+            if let Some(r) = &report {
+                let mut r = r.clone();
+                r.dump = dump;
                 out.push(r);
             }
+            // What is not put back is forgotten: its folder is gone.
+            kept.reports.insert(folder, (stamp, report));
         }
     }
     out
@@ -688,8 +802,27 @@ const DUMPS_NEED_ADMIN: &str = "The dumps of stop errors and of the problems Win
 /// recovered from. The crash a dump belongs to gets the stop's parameters,
 /// the moment and the driver to blame; a dump no event or report names is
 /// a crash of its own.
-fn kernel_dumps(crashes: &mut Vec<Crash>, notes: &mut Vec<String>) {
+fn kernel_dumps(crashes: &mut Vec<Crash>, notes: &mut Vec<String>, kept: &mut Kept) {
     let mut drivers = Drivers::new();
+    // A dump as it was the last time is not read again; one that is not
+    // asked for in this pass is forgotten.
+    let before = std::mem::take(&mut kept.dumps);
+    let mut dump = |path: &Path| -> Result<KernelDump, String> {
+        let key = path.display().to_string().to_ascii_lowercase();
+        // None: no such file, or one whose folder cannot be entered.
+        let Some(stamp) = Stamp::of(path) else {
+            return kdump::read(path);
+        };
+        let d = match before.get(&key) {
+            Some((was, d)) if *was == stamp => d.clone(),
+            _ => {
+                kept.files_read += 1;
+                kdump::read(path)
+            }
+        };
+        kept.dumps.insert(key, (stamp, d.clone()));
+        d
+    };
     let note = |notes: &mut Vec<String>| {
         if !notes.iter().any(|n| n == DUMPS_NEED_ADMIN) {
             notes.push(DUMPS_NEED_ADMIN.to_string());
@@ -703,7 +836,7 @@ fn kernel_dumps(crashes: &mut Vec<Crash>, notes: &mut Vec<String>) {
         let Some(path) = c.dump.clone() else {
             continue;
         };
-        match kdump::read(Path::new(&path)) {
+        match dump(Path::new(&path)) {
             Ok(d) if same_stop(c, &d) => {
                 read.insert(path.to_ascii_lowercase());
                 apply(c, &d, &mut drivers);
@@ -753,7 +886,7 @@ fn kernel_dumps(crashes: &mut Vec<Crash>, notes: &mut Vec<String>) {
     found.sort_by_key(|(p, _)| std::fs::metadata(p).map_or(u64::MAX, |m| m.len()));
 
     for (path, kind) in found {
-        let d = match kdump::read(&path) {
+        let d = match dump(&path) {
             Ok(d) => d,
             Err(_) if denied(&path) => {
                 note(notes);
@@ -980,15 +1113,83 @@ mod tests {
         // Newest first: a burst of three five minutes apart, a crash, and
         // a lone error long before.
         let mut list = vec![gpu(100), gpu(95), gpu(90), other, gpu(10)];
-        gpu_bursts(&mut list);
+        bursts(&mut list);
         assert_eq!(list.len(), 3);
         assert_eq!(list[0].at, 100 * minute);
         assert_eq!(
             list[0].detail.as_deref(),
             Some("3 errors over 10 min. an error")
         );
+        assert_eq!((list[0].burst, list[0].times()), (3, 3));
         assert_eq!(list[1].program, "a.exe");
         assert_eq!(list[2].detail.as_deref(), Some("an error"));
+        assert_eq!((list[2].burst, list[2].times()), (0, 1));
+    }
+
+    /// One that never stops for a quarter of an hour is one line, however
+    /// long it goes on.
+    #[test]
+    fn a_stream_of_errors_is_said_in_hours_and_days() {
+        let minute = 60 * SECOND;
+        let stream = |minutes: i64| {
+            let mut list: Vec<Crash> = (0..=minutes / 10)
+                .rev()
+                .map(|i| Crash {
+                    at: i * 10 * minute,
+                    kind: CrashKind::Hardware,
+                    program: "Processor".into(),
+                    code: Some(19),
+                    detail: Some("corrected".into()),
+                    ..Default::default()
+                })
+                .collect();
+            bursts(&mut list);
+            assert_eq!(list.len(), 1);
+            list.remove(0).detail.unwrap()
+        };
+        assert_eq!(stream(110), "12 errors over 110 min. corrected");
+        assert_eq!(stream(300), "31 errors over 5 h. corrected");
+        assert_eq!(stream(3 * 1440), "433 errors over 3 days. corrected");
+    }
+
+    /// Two volumes' errors come interleaved: each is its own burst, and a
+    /// different error of the same disk is another.
+    #[test]
+    fn hardware_errors_are_one_line_for_each_part_and_error() {
+        let minute = 60 * SECOND;
+        let hw = |program: &str, code: u32, at: i64| Crash {
+            at: at * minute,
+            kind: CrashKind::Hardware,
+            program: program.into(),
+            code: Some(code),
+            detail: Some("corrupt".into()),
+            ..Default::default()
+        };
+        let mut list = vec![
+            hw("Volume J:", 55, 100),
+            hw("Volume K:", 55, 99),
+            hw("Volume J:", 55, 98),
+            hw("Disk 5", 51, 97),
+            hw("Volume K:", 55, 96),
+            hw("Disk 5", 153, 95),
+            hw("Volume J:", 55, 60),
+        ];
+        bursts(&mut list);
+        let lines: Vec<(&str, Option<u32>, &str)> = list
+            .iter()
+            .map(|c| (c.program.as_str(), c.code, c.detail.as_deref().unwrap()))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("Volume J:", Some(55), "2 errors over 2 min. corrupt"),
+                ("Volume K:", Some(55), "2 errors over 3 min. corrupt"),
+                ("Disk 5", Some(51), "corrupt"),
+                ("Disk 5", Some(153), "corrupt"),
+                // More than a quarter of an hour before the others.
+                ("Volume J:", Some(55), "corrupt"),
+            ]
+        );
     }
     use crate::evtlog::parse;
 
@@ -1146,6 +1347,56 @@ mod tests {
     }
 
     #[test]
+    fn a_report_is_read_once_until_it_changes() {
+        let root = std::env::temp_dir().join(format!("anabolic-wer-{}", crate::random_hex(4)));
+        let folder = root.join("AppCrash_x_1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let write = |version: &str| {
+            let text = format!(
+                "\u{feff}Version=1\r\nEventType=APPCRASH\r\nEventTime=134390397901552468\r\n\
+                 ReportIdentifier=d8670a85\r\nSig[0].Name=Application Name\r\n\
+                 Sig[0].Value=steamwebhelper.exe\r\nSig[1].Name=Application Version\r\n\
+                 Sig[1].Value={version}\r\n"
+            );
+            let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            std::fs::write(folder.join("Report.wer"), bytes).unwrap();
+        };
+        write("11.15.70.27");
+        let dirs = [root.clone()];
+        let mut kept = Kept::default();
+        let pass = |kept: &mut Kept| {
+            kept.files_read = 0;
+            let reports = reports_in(&dirs, &mut Vec::new(), kept);
+            (reports, kept.files_read)
+        };
+
+        let (first, read) = pass(&mut kept);
+        assert_eq!(read, 1);
+        assert_eq!(first[0].sig("Application Version"), Some("11.15.70.27"));
+        assert_eq!(first[0].dump, None);
+
+        // As it was: from memory. A dump put beside it is still found.
+        let dump = folder.join("memory.hdmp");
+        std::fs::write(&dump, b"MDMP").unwrap();
+        let (again, read) = pass(&mut kept);
+        assert_eq!(read, 0);
+        assert_eq!(again[0].sig("Application Version"), Some("11.15.70.27"));
+        assert_eq!(again[0].dump.as_deref(), Some(dump.as_path()));
+
+        // Written again, longer: read again.
+        write("11.15.70.270");
+        let (changed, read) = pass(&mut kept);
+        assert_eq!(read, 1);
+        assert_eq!(changed[0].sig("Application Version"), Some("11.15.70.270"));
+
+        // Its folder gone: nothing is kept of it.
+        std::fs::remove_dir_all(&folder).unwrap();
+        let (gone, read) = pass(&mut kept);
+        assert_eq!((gone.len(), read, kept.reports.len()), (0, 0, 0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn counts_a_queued_kernel_report_once_at_the_time_it_happened() {
         // Error Reporting logs a queued report again each time it tries to
         // send it.
@@ -1213,5 +1464,28 @@ mod tests {
             );
         }
         println!("{} in {:?}; notes {:?}", c.crashes.len(), c.took, c.notes);
+    }
+
+    #[test]
+    #[ignore = "reads this machine's logs"]
+    fn a_second_read_reads_no_file_again() {
+        let mut kept = Kept::default();
+        let first = read_with(&mut kept).unwrap();
+        let files = kept.files_read;
+        let second = read_with(&mut kept).unwrap();
+        println!(
+            "first: {files} files in {:?}; again: {} files in {:?}; {} reports and {} dumps kept",
+            first.took,
+            kept.files_read,
+            second.took,
+            kept.reports.len(),
+            kept.dumps.len()
+        );
+        assert!(files > 0, "this machine has no report or dump to read");
+        assert_eq!(kept.files_read, 0);
+        assert_eq!(
+            format!("{:?}", first.crashes),
+            format!("{:?}", second.crashes)
+        );
     }
 }

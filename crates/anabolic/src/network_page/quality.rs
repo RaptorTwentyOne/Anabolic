@@ -131,7 +131,7 @@ impl QualityView {
             .name("trace-route".into())
             .spawn(move || {
                 let _ = tx.send(netquality::trace(to, 3));
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.tracing = Some((to, rx));

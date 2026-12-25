@@ -387,6 +387,14 @@ pub struct SystemStats {
     /// DPC and ISR times per driver; None unless latency tracing is on.
     pub latency: Option<Arc<crate::latency::LatencyStats>>,
     pub latency_trace_error: Option<String>,
+    /// Sound that dropped out; None unless frame tracing is on, which it
+    /// is listened for beside.
+    pub audio: Option<Arc<crate::audio::AudioStats>>,
+    pub audio_trace_error: Option<String>,
+    /// The session being recorded, and what became of the one that ended
+    /// last.
+    pub session: Option<Arc<crate::sessions::Live>>,
+    pub session_ended: Option<Arc<crate::sessions::Ended>>,
     /// Every connection and listening port; None unless asked for.
     pub net_activity: Option<Arc<NetActivity>>,
     /// The name programs looked up for each address (forward DNS: what

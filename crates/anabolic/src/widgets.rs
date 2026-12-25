@@ -367,7 +367,7 @@ pub fn scroll_bar<R>(ui: &Ui, right: f32, scroll: &egui::scroll_area::ScrollArea
         let mut state = scroll.state;
         state.offset.y = offset;
         state.store(ui.ctx(), scroll.id);
-        ui.ctx().request_repaint();
+        crate::repaint(ui.ctx());
     } else {
         ui.data_mut(|d| d.remove::<f32>(id));
     }

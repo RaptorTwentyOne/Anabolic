@@ -8,8 +8,13 @@
 //! drives. Verbs under the user's own Classes key (no administrator
 //! needed, nothing machine-wide); on Windows 11 they are under "Show more
 //! options". Each runs Anabolic with --locks or --space and the path.
+//!
+//! An entry that runs a program that is gone does nothing when chosen, so
+//! the menu is kept pointing at an Anabolic that is there: a start points
+//! it at itself (the app decides when), and the installer takes it out as
+//! it removes Anabolic.
 
-use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, HKEY_USERS};
 
 use crate::reg;
 
@@ -73,25 +78,28 @@ fn register_at(base: &str, exe: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn unregister_at(base: &str) -> Result<(), String> {
+fn unregister_at(root: HKEY, base: &str) -> Result<(), String> {
     for (class, verb, ..) in VERBS {
-        reg::delete_key(HKEY_CURRENT_USER, &key(base, class, verb))?;
+        reg::delete_key(root, &key(base, class, verb))?;
     }
     Ok(())
 }
 
 /// The program the menu runs now, when it is there.
-fn registered_at(base: &str) -> Option<String> {
+fn registered_at(root: HKEY, base: &str) -> Option<String> {
     let (class, verb, ..) = VERBS[0];
-    let command = reg::text_at(
-        HKEY_CURRENT_USER,
-        &format!(r"{}\command", key(base, class, verb)),
-        "",
-    )?;
+    let command = reg::text_at(root, &format!(r"{}\command", key(base, class, verb)), "")?;
     command
         .strip_prefix('"')
         .and_then(|c| c.split('"').next())
         .map(str::to_string)
+}
+
+/// Takes the verbs under `base` out when it is `exe` they run: a menu that
+/// runs another copy of Anabolic is that copy's.
+fn forget_at(root: HKEY, base: &str, exe: &str) -> bool {
+    registered_at(root, base).is_some_and(|runs| runs.eq_ignore_ascii_case(exe))
+        && unregister_at(root, base).is_ok()
 }
 
 /// Puts the verbs in Explorer's menu, running `exe`.
@@ -100,11 +108,27 @@ pub fn register(exe: &str) -> Result<(), String> {
 }
 
 pub fn unregister() -> Result<(), String> {
-    unregister_at(CLASSES)
+    unregister_at(HKEY_CURRENT_USER, CLASSES)
 }
 
 pub fn registered() -> Option<String> {
-    registered_at(CLASSES)
+    registered_at(HKEY_CURRENT_USER, CLASSES)
+}
+
+/// Takes the menu that runs `exe` away from everyone whose part of the
+/// registry is loaded (who is signed in), and says from how many. The
+/// installer does this as it removes Anabolic, running as the system: no
+/// menu is left with entries that start a file that is gone.
+pub fn forget_everyone(exe: &str) -> usize {
+    let Some(users) = reg::open(HKEY_USERS, "", false) else {
+        return 0;
+    };
+    reg::subkeys(&users)
+        .iter()
+        // Each account is there twice: its classes are under the first too.
+        .filter(|sid| !sid.ends_with("_Classes"))
+        .filter(|sid| forget_at(HKEY_USERS, &format!(r"{sid}\{CLASSES}"), exe))
+        .count()
 }
 
 #[cfg(test)]
@@ -116,7 +140,7 @@ mod tests {
         let base = format!(r"Software\Anabolic-test-{}", crate::random_hex(4));
         register_at(&base, r"C:\Tools\anabolic.exe").unwrap();
         assert_eq!(
-            registered_at(&base).as_deref(),
+            registered_at(HKEY_CURRENT_USER, &base).as_deref(),
             Some(r"C:\Tools\anabolic.exe")
         );
         let command = reg::text_at(
@@ -128,8 +152,36 @@ mod tests {
             command.as_deref(),
             Some(r#""C:\Tools\anabolic.exe" --space "%V""#)
         );
-        unregister_at(&base).unwrap();
-        assert!(registered_at(&base).is_none());
+        unregister_at(HKEY_CURRENT_USER, &base).unwrap();
+        assert!(registered_at(HKEY_CURRENT_USER, &base).is_none());
         reg::delete_key(HKEY_CURRENT_USER, &base).unwrap();
+    }
+
+    #[test]
+    fn a_removed_anabolic_takes_its_menu_along_and_no_other() {
+        let base = format!(r"Software\Anabolic-test-{}", crate::random_hex(4));
+        register_at(&base, r"C:\Tools\anabolic.exe").unwrap();
+        // Another copy's menu stays.
+        assert!(!forget_at(
+            HKEY_CURRENT_USER,
+            &base,
+            r"C:\Program Files\Anabolic\anabolic.exe"
+        ));
+        assert!(registered_at(HKEY_CURRENT_USER, &base).is_some());
+        // Its own goes, however the path is written.
+        assert!(forget_at(
+            HKEY_CURRENT_USER,
+            &base,
+            r"c:\tools\ANABOLIC.EXE"
+        ));
+        assert!(registered_at(HKEY_CURRENT_USER, &base).is_none());
+        assert!(!forget_at(
+            HKEY_CURRENT_USER,
+            &base,
+            r"C:\Tools\anabolic.exe"
+        ));
+        reg::delete_key(HKEY_CURRENT_USER, &base).unwrap();
+        // Everyone signed in is looked at, and nobody's menu runs this.
+        assert_eq!(forget_everyone(r"C:\Nowhere\anabolic-test.exe"), 0);
     }
 }

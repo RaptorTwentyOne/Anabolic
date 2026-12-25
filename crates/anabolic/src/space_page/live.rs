@@ -90,7 +90,7 @@ impl Live {
     pub fn start(&mut self, ctx: &egui::Context, tree: &Tree) {
         *self = Live::default();
         let ctx = ctx.clone();
-        self.watch = anabolic_core::space::watch(tree, Box::new(move || ctx.request_repaint()));
+        self.watch = anabolic_core::space::watch(tree, Box::new(move || crate::repaint(&ctx)));
     }
 
     pub fn following(&self) -> bool {

@@ -10,6 +10,7 @@
 mod access;
 mod activity_page;
 mod app;
+mod awake_view;
 mod bench;
 mod changes_view;
 mod checkup_view;
@@ -28,6 +29,7 @@ mod displays_view;
 #[cfg(windows)]
 mod driverstore_view;
 mod explorer;
+mod feedback;
 mod fmt;
 mod gamemode;
 mod graph;
@@ -48,6 +50,9 @@ mod overview_page;
 mod palette;
 mod panes;
 mod perf;
+// Drawn for the session card only, and sessions are Windows' so far.
+#[cfg(windows)]
+mod picture;
 mod platform;
 mod proc_table;
 mod rules;
@@ -57,6 +62,10 @@ mod services_page;
 #[cfg(windows)]
 #[path = "windows/session.rs"]
 mod session;
+#[cfg(windows)]
+mod session_watch;
+#[cfg(windows)]
+mod sessions_view;
 mod settings;
 #[cfg(debug_assertions)]
 mod shot;
@@ -71,6 +80,9 @@ mod theme;
 #[cfg_attr(target_os = "linux", path = "linux/tray.rs")]
 mod tray;
 mod tree;
+mod vms_page;
+mod vms_view;
+mod vram_alert;
 mod vt;
 mod whats_new;
 mod widgets;
@@ -119,8 +131,13 @@ pub fn run() -> eframe::Result {
         }
     }
     // The installer, as it removes Anabolic: every user's sign-in task
-    // goes with it. Nothing else starts.
+    // goes with it, and Explorer's menu of those signed in, so neither is
+    // left starting a file that is gone. Nothing else starts.
     if args.iter().any(|a| a == "--forget-sign-in") {
+        #[cfg(windows)]
+        if let Ok(exe) = std::env::current_exe() {
+            anabolic_core::shellmenu::forget_everyone(&exe.display().to_string());
+        }
         if let Err(e) = anabolic_core::signin::forget_everyone() {
             eprintln!("anabolic: {e}");
             std::process::exit(1);
@@ -296,11 +313,15 @@ fn message_box(text: &str, error: bool) {
     }
 }
 
-/// Wakes the UI from another thread. On Linux the window `ctx` came from
-/// may have closed since: the window up now is woken, or the loop that runs
-/// while there is none (see `windowless`).
+/// Asks the UI to paint, from its own thread or any other, and notes when:
+/// stalls.log measures a late frame from it, so every request comes through
+/// here. On Linux the window `ctx` came from may have closed since: the
+/// window up now is woken, or the loop that runs while there is none (see
+/// `windowless`).
 pub(crate) fn repaint(ctx: &egui::Context) {
+    stalls::asked();
     #[cfg(windows)]
+    #[allow(clippy::disallowed_methods)]
     ctx.request_repaint();
     #[cfg(target_os = "linux")]
     {
@@ -335,7 +356,7 @@ pub(crate) fn come_forward(ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
     activated();
-    stalls::wake(ctx);
+    repaint(ctx);
 }
 
 /// What a window program has to say before (or instead of) its window:

@@ -12,6 +12,7 @@
 //! instances starting together cannot both miss each other the way a search
 //! for an existing window could.
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -26,8 +27,8 @@ use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    EnumWindows, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowThreadProcessId,
+    InternalGetWindowText, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow,
     ShowWindow, SwitchToThisWindow,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -188,8 +189,16 @@ pub fn style_title_bar(caption: u32, border: u32) -> bool {
     true
 }
 
-/// This process' top-level "Anabolic…" window.
+/// This process' top-level "Anabolic…" window. Found once and kept: the
+/// window lives as long as the program, and the UI asks every two seconds.
+///
+/// Never waits for another thread. The titles are read where Windows
+/// keeps them: GetWindowText asks a window of this process itself, with a
+/// message, and waits for as long as that window's thread is busy. The
+/// notification icon's is, for as long as Explorer does not answer it, and
+/// the UI thread stood still with it.
 pub fn own_window() -> Option<HWND> {
+    static FOUND: AtomicIsize = AtomicIsize::new(0);
     struct Search {
         pid: u32,
         found: Option<HWND>,
@@ -203,7 +212,7 @@ pub fn own_window() -> Option<HWND> {
             return BOOL(1);
         }
         let mut title = [0u16; 64];
-        let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+        let len = unsafe { InternalGetWindowText(hwnd, &mut title) }.max(0) as usize;
         if !String::from_utf16_lossy(&title[..len]).starts_with("Anabolic") {
             return BOOL(1);
         }
@@ -214,7 +223,18 @@ pub fn own_window() -> Option<HWND> {
         pid: std::process::id(),
         found: None,
     };
+    // Still there and still ours: a handle is given out again once its
+    // window is gone.
+    let kept = HWND(FOUND.load(Ordering::Relaxed) as *mut _);
+    let mut owner = 0u32;
+    if !kept.is_invalid()
+        && unsafe { GetWindowThreadProcessId(kept, Some(&mut owner)) } != 0
+        && owner == search.pid
+    {
+        return Some(kept);
+    }
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut search as isize)) };
+    FOUND.store(search.found.map_or(0, |h| h.0 as isize), Ordering::Relaxed);
     search.found
 }
 
@@ -240,5 +260,47 @@ mod tests {
         assert!(matches!(claim_named(&name), Claim::Running));
         rx.recv_timeout(Duration::from_secs(2))
             .expect("the second signal was lost");
+    }
+
+    #[test]
+    fn finds_its_window_without_waiting_for_the_thread_that_owns_it() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        // A window of a thread that answers no message, as the notification
+        // icon's does not while Explorer hangs.
+        let (made, made_rx) = mpsc::channel();
+        let (done, done_rx) = mpsc::channel::<()>();
+        let owner = thread::spawn(move || unsafe {
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Anabolic (a test's window)"),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("a window");
+            made.send(hwnd.0 as isize).unwrap();
+            let _ = done_rx.recv();
+            let _ = DestroyWindow(hwnd);
+        });
+        let hwnd = made_rx.recv().unwrap();
+        let (found, found_rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = found.send(own_window().map(|h| h.0 as isize));
+        });
+        let found = found_rx.recv_timeout(Duration::from_secs(3));
+        drop(done);
+        owner.join().unwrap();
+        assert_eq!(found, Ok(Some(hwnd)), "waited for the window's thread");
+        // Gone: the handle kept is not handed out again.
+        assert_ne!(own_window().map(|h| h.0 as isize), Some(hwnd));
     }
 }

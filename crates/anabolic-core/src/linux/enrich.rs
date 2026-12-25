@@ -42,12 +42,13 @@ pub(super) fn worker(requests: Receiver<EnrichRequest>, results: Sender<Enriched
 
 /// The details of one process, read on the calling thread with caches of
 /// its own (the MCP server asks for any process, not the ones on screen).
-pub fn details_of(key: ProcKey, sid: Option<Arc<[u8]>>) -> ProcessDetails {
+pub fn details_of(key: ProcKey, sid: Option<Arc<[u8]>>, name: &str) -> ProcessDetails {
     enrich(
         &EnrichRequest {
             key,
             sid,
             nt_path: None,
+            name: name.into(),
         },
         &mut Caches::default(),
     )
@@ -198,7 +199,7 @@ mod tests {
             pid: std::process::id(),
             create_time: me.create_time(),
         };
-        let d = details_of(key, None);
+        let d = details_of(key, None, "");
         assert!(d.path.as_deref().is_some_and(|p| p.contains("anabolic")));
         assert!(d.command_line.is_some());
         assert_eq!(d.arch, Some(Arch::X64));
@@ -226,6 +227,7 @@ mod tests {
             key,
             sid: None,
             nt_path: None,
+            name: "".into(),
         };
         let started = std::time::Instant::now();
         let details: Vec<ProcessDetails> = mine

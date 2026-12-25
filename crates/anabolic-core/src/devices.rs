@@ -15,7 +15,7 @@ use std::time::Duration;
 mod imp;
 pub use imp::read;
 #[cfg(windows)]
-pub(crate) use imp::{instance_ids, list, node, number, resources, text};
+pub(crate) use imp::{PciPlace, instance_ids, list, node, number, pci_at, resources, text};
 
 #[derive(Clone, Debug, Default)]
 pub struct Device {

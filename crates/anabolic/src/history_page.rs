@@ -122,7 +122,7 @@ impl HistoryPage {
                     }),
                 };
                 let _ = tx.send(Answer { days, loaded });
-                crate::stalls::wake(&ctx);
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.pending = Some(rx);

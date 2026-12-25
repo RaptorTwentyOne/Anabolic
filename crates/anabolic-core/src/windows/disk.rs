@@ -20,6 +20,7 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW,
     FindNextVolumeW, FindVolumeClose, GetDiskFreeSpaceExW, GetDriveTypeW, GetVolumeInformationW,
     GetVolumePathNamesForVolumeNameW, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, OPEN_EXISTING,
+    QueryDosDeviceW,
 };
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
@@ -157,33 +158,118 @@ fn bus_name(bus: i32) -> &'static str {
     }
 }
 
-fn identify(handle: &OwnedHandle, number: u32) -> DiskStats {
-    let mut stats = DiskStats {
-        number,
-        ..Default::default()
-    };
+/// A disk's model and the bus it is on, as its driver describes it (the
+/// disk itself is not asked: one that sleeps stays asleep).
+fn model_and_bus(handle: &OwnedHandle) -> Option<(String, &'static str)> {
     let mut buf = [0u64; 128];
-    if ioctl(
+    if !ioctl(
         handle,
         IOCTL_STORAGE_QUERY_PROPERTY,
         Some(&property_query(StorageDeviceProperty)),
         &mut buf,
     ) {
-        let bytes =
-            unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
-        let d = unsafe {
-            buf.as_ptr()
-                .cast::<STORAGE_DEVICE_DESCRIPTOR>()
-                .read_unaligned()
-        };
-        let vendor = ascii_at(bytes, d.VendorIdOffset);
-        let product = ascii_at(bytes, d.ProductIdOffset);
-        stats.model = if vendor.is_empty() || product.starts_with(&vendor) {
-            product
-        } else {
-            format!("{vendor} {product}")
-        };
-        stats.bus = bus_name(d.BusType.0);
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), size_of_val(&buf)) };
+    let d = unsafe {
+        buf.as_ptr()
+            .cast::<STORAGE_DEVICE_DESCRIPTOR>()
+            .read_unaligned()
+    };
+    let vendor = ascii_at(bytes, d.VendorIdOffset);
+    let product = ascii_at(bytes, d.ProductIdOffset);
+    let model = if vendor.is_empty() || product.starts_with(&vendor) {
+        product
+    } else {
+        format!("{vendor} {product}")
+    };
+    Some((model, bus_name(d.BusType.0)))
+}
+
+/// The disk of this number, if one is attached: its model and its bus
+/// ("NVMe", "USB", "Virtual"), either empty when the driver does not say.
+pub(crate) fn kind_of(number: u32) -> Option<(String, &'static str)> {
+    let handle = open(&format!(r"\\.\PhysicalDrive{number}"))?;
+    Some(model_and_bus(&handle).unwrap_or_default())
+}
+
+/// The kernel's name for the disk of this number, if one is attached:
+/// "\Device\Harddisk1\DR1". The number goes to the next disk attached
+/// once its disk is gone; the name's second part is not given twice
+/// between two starts of Windows.
+pub(crate) fn device_of(number: u32) -> Option<String> {
+    dos_device(&format!("PhysicalDrive{number}"))
+}
+
+/// What a name in the kernel's DOS devices points at: "Scsi3:" is
+/// "\Device\RaidPort3", "J:" a "\Device\HarddiskVolume7".
+fn dos_device(name: &str) -> Option<String> {
+    let name = wide(name);
+    let mut target = [0u16; 512];
+    let n = unsafe { QueryDosDeviceW(PCWSTR(name.as_ptr()), Some(&mut target)) };
+    (n > 0).then(|| from_wide(&target))
+}
+
+/// The disks behind a storage adapter, by the adapter's name in the
+/// kernel ("\Device\RaidPort3"): each disk says which port it is on, and
+/// the port's name is looked up.
+pub(crate) fn behind(adapter: &str) -> Vec<u32> {
+    // IOCTL_SCSI_GET_ADDRESS and what it fills.
+    const GET_ADDRESS: u32 = 0x0004_1018;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Address {
+        length: u32,
+        port: u8,
+        path: u8,
+        target: u8,
+        lun: u8,
+    }
+    let mut ports: HashMap<u8, bool> = HashMap::new();
+    (0..32u32)
+        .filter(|n| {
+            let Some(handle) = open(&format!(r"\\.\PhysicalDrive{n}")) else {
+                return false;
+            };
+            let mut address = Address::default();
+            ioctl(&handle, GET_ADDRESS, None, &mut address)
+                && *ports.entry(address.port).or_insert_with(|| {
+                    dos_device(&format!("Scsi{}:", address.port))
+                        .is_some_and(|device| device.eq_ignore_ascii_case(adapter))
+                })
+        })
+        .collect()
+}
+
+/// The volume a drive letter ("C:") names now: its name in the kernel
+/// ("\Device\HarddiskVolume7") and the disk it sits on, where it sits on
+/// one.
+pub(crate) fn volume_now(letter: &str) -> Option<(String, Option<u32>)> {
+    let device = dos_device(letter)?;
+    let disk = open(&format!(r"\\.\{letter}")).and_then(|handle| {
+        let mut buf = [0u64; 32];
+        if !ioctl(
+            &handle,
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            None,
+            &mut buf,
+        ) {
+            return None;
+        }
+        let extents = unsafe { buf.as_ptr().cast::<VOLUME_DISK_EXTENTS>().read_unaligned() };
+        (extents.NumberOfDiskExtents > 0).then(|| extents.Extents[0].DiskNumber)
+    });
+    Some((device, disk))
+}
+
+fn identify(handle: &OwnedHandle, number: u32) -> DiskStats {
+    let mut stats = DiskStats {
+        number,
+        ..Default::default()
+    };
+    if let Some((model, bus)) = model_and_bus(handle) {
+        stats.model = model;
+        stats.bus = bus;
     }
     let mut penalty = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
     if ioctl(

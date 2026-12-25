@@ -329,6 +329,85 @@ impl App {
                 self.set_view(view);
             }
         }
+        #[cfg(windows)]
+        self.window_finder(ui);
+    }
+
+    /// The target beside the views: dragged onto a window, it selects the
+    /// process that window belongs to. The window manager is asked whose
+    /// it is; no process is opened and nothing is sent to the window.
+    #[cfg(windows)]
+    fn window_finder(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        static GLYPH: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+        let glyph = *GLYPH.get_or_init(|| {
+            let target = theme::icon::TARGET.chars().next().unwrap_or(' ');
+            if ui.fonts_mut(|f| f.has_glyph(&theme::icon_font(14.0), target)) {
+                theme::icon::TARGET
+            } else {
+                theme::icon::POINTER
+            }
+        });
+        let target = ui
+            .add(egui::Button::new(widgets::icon(glyph, 14.0)).sense(egui::Sense::click_and_drag()))
+            .on_hover_text(
+                "Whose window is this? Drag this target onto any window and let go: its \
+                 process is selected here.",
+            );
+        if target.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if target.clicked() {
+            self.toasts
+                .info("Drag the target onto a window and let go there.");
+        }
+        if !target.drag_stopped() {
+            return;
+        }
+        // Where the pointer was let go, in the screen's pixels: the
+        // window's place on the screen plus the pointer's place in it.
+        let ctx = ui.ctx();
+        let (Some(at), Some(window)) = (
+            ctx.pointer_latest_pos().or(target.interact_pointer_pos()),
+            ctx.input(|i| i.viewport().inner_rect),
+        ) else {
+            return;
+        };
+        // Let go over Anabolic itself: a change of mind.
+        if ctx.content_rect().contains(at) {
+            return;
+        }
+        let scale = ctx.pixels_per_point();
+        let x = ((window.min.x + at.x) * scale).round() as i32;
+        let y = ((window.min.y + at.y) * scale).round() as i32;
+        let Some(found) = anabolic_core::foreground::window_at(x, y) else {
+            self.toasts.info("No window there.");
+            return;
+        };
+        let owner = self
+            .snapshot
+            .processes
+            .iter()
+            .find(|p| p.pid == found.pid && p.state != ProcState::Exited)
+            .map(|p| (p.key, p.name.clone()));
+        match owner {
+            Some((key, _)) if found.pid == std::process::id() => self.go_to(key),
+            Some((key, name)) => {
+                self.go_to(key);
+                self.toasts.info(if found.title.is_empty() {
+                    format!("That window belongs to {name} ({}).", found.pid)
+                } else {
+                    format!(
+                        "\u{201C}{}\u{201D} belongs to {name} ({}).",
+                        found.title, found.pid
+                    )
+                });
+            }
+            None => self.toasts.error(format!(
+                "That window belongs to process {}, which the list does not have yet.",
+                found.pid
+            )),
+        }
     }
 
     /// Elevation, refresh rate, pause: right-aligned on every page.
@@ -465,6 +544,51 @@ impl App {
         if show_apps {
             let ram = alert.what == "RAM";
             self.apps_by_memory(ram);
+        }
+    }
+
+    /// A graphics card's own memory is full: who is short, and what would
+    /// make room.
+    pub(super) fn vram_bar(&mut self, ui: &mut egui::Ui, out: &mut Vec<UiCmd>) {
+        let Some(full) = self.vram.shown(Instant::now()) else {
+            return;
+        };
+        let mut dismiss = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .small_button(widgets::icon(theme::icon::CLOSE, 10.0))
+                .on_hover_text("Hide until the card has room again")
+                .clicked()
+            {
+                dismiss = true;
+            }
+            if ui
+                .small_button("Show the GPU")
+                .on_hover_text("Who holds its memory, and what was kept out of it")
+                .clicked()
+            {
+                out.push(UiCmd::ShowPerf(PerfView::Gpu(full.gpu)));
+            }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.label(widgets::icon(theme::icon::WARNING, 13.0).color(theme::ELEVATED_TEXT));
+                widgets::text(
+                    ui,
+                    130.0,
+                    Align::Min,
+                    widgets::strong("Video memory full", theme::BODY).color(theme::TEXT),
+                );
+                let line = crate::vram_alert::line(full, self.snapshot.own_pid);
+                ui.add(egui::Label::new(RichText::new(line).color(theme::TEXT)).truncate())
+                    .on_hover_text(
+                        "What does not fit in the card's own memory is kept in system memory, \
+                         which the card reads across PCIe, many times slower: the game stutters. \
+                         Closing a program that holds video memory, lower texture settings or a \
+                         lower resolution make room.",
+                    );
+            });
+        });
+        if dismiss {
+            self.vram.dismissed = true;
         }
     }
 

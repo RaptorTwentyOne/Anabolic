@@ -491,7 +491,7 @@ fn programs_tab(
     let total = rows.len();
     ui.horizontal(|ui| {
         if view.filter_box(ui, "Filter: program, PID, destination", rows.len(), total) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.label(RichText::new(TOTALS_NOTE).small().color(theme::TEXT_WEAK));
     });
@@ -772,7 +772,7 @@ fn connections_table(
             rows.len(),
             list.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
     });
     if let Some((c, _, name, _)) = selected.and_then(|k| rows.iter().find(|(c, ..)| id(c) == k)) {
@@ -1024,7 +1024,7 @@ fn listening_tab(
             rows.len(),
             activity.listeners.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.label(
             RichText::new(format!(
@@ -1245,7 +1245,7 @@ fn destinations_tab(
     });
     ui.horizontal(|ui| {
         if view.filter_box(ui, "Filter: name, address, program", rows.len(), total) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.label(
             RichText::new(
@@ -1411,7 +1411,7 @@ fn lookups_tab(ui: &mut Ui, page: &mut NetworkPage, snap: &Snapshot, out: &mut V
             rows.len(),
             log.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.label(
             RichText::new(format!(

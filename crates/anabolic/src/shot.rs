@@ -17,6 +17,22 @@ use eframe::egui::{self, ColorImage};
 
 static STARTED: OnceLock<Instant> = OnceLock::new();
 static REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The pictures still being written. The window does not wait on the disk
+/// for one: a busy disk took 1.5 s over a single picture, and stalls.log
+/// held that against the page it showed.
+static WRITING: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Waits for the pictures still being written: call as the program ends.
+pub fn finish() {
+    let writing = WRITING
+        .lock()
+        .map(|mut w| std::mem::take(&mut *w))
+        .unwrap_or_default();
+    for thread in writing {
+        let _ = thread.join();
+    }
+}
 /// ANABOLIC_SCREENSHOT_AFTER=<seconds> waits longer, for pages that fill slowly.
 fn after() -> Duration {
     std::env::var("ANABOLIC_SCREENSHOT_AFTER")
@@ -59,8 +75,14 @@ pub fn frame(ctx: &egui::Context) {
                     }
                     None => path.clone().into(),
                 };
-                if let Err(e) = std::fs::write(&path, bmp(image)) {
-                    eprintln!("anabolic: screenshot: {e}");
+                let image = image.clone();
+                let thread = std::thread::spawn(move || {
+                    if let Err(e) = std::fs::write(&path, bmp(&image)) {
+                        eprintln!("anabolic: screenshot: {e}");
+                    }
+                });
+                if let Ok(mut writing) = WRITING.lock() {
+                    writing.push(thread);
                 }
             }
         }
@@ -171,7 +193,7 @@ pub fn script(ctx: &egui::Context, raw: &mut egui::RawInput) {
                 if shift || ctrl {
                     raw.events.push(egui::Event::ModifiersChanged(modifiers));
                     SHIFT.store(true, std::sync::atomic::Ordering::Relaxed);
-                    ctx.request_repaint();
+                    crate::repaint(ctx);
                 }
                 match egui::Key::from_name(name) {
                     // As egui-winit gives it on Windows.

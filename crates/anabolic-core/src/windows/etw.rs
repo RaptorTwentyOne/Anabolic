@@ -337,6 +337,24 @@ impl Session {
         &self,
         callback: impl FnMut(&EVENT_RECORD) + Send + 'static,
     ) -> Result<JoinHandle<()>, String> {
+        self.consume_at(None, callback)
+    }
+
+    /// The same on a thread that runs ahead of ordinary ones: for the
+    /// traces that time a game, whose callbacks do little and must not
+    /// fall behind while Anabolic stands back.
+    pub fn consume_urgently(
+        &self,
+        callback: impl FnMut(&EVENT_RECORD) + Send + 'static,
+    ) -> Result<JoinHandle<()>, String> {
+        self.consume_at(Some(crate::hardening::ThreadPriority::Urgent), callback)
+    }
+
+    fn consume_at(
+        &self,
+        priority: Option<crate::hardening::ThreadPriority>,
+        callback: impl FnMut(&EVENT_RECORD) + Send + 'static,
+    ) -> Result<JoinHandle<()>, String> {
         let context = Box::into_raw(Box::new(Box::new(callback) as Callback));
         // SAFETY: plain data; the unions are filled in below.
         let mut logfile: EVENT_TRACE_LOGFILEW = unsafe { std::mem::zeroed() };
@@ -355,9 +373,16 @@ impl Session {
             return Err(windows::core::Error::from_thread().message());
         }
         let context = context as usize;
+        // Named after its session, so a stack or a thread list tells the
+        // traces' readers apart.
+        let session = String::from_utf16_lossy(&self.name);
+        let session = session.trim_end_matches('\0').to_lowercase();
         thread::Builder::new()
-            .name("anabolic-etw".into())
+            .name(format!("etw {session}"))
             .spawn(move || {
+                if let Some(priority) = priority {
+                    crate::hardening::set_current_thread_priority(priority);
+                }
                 let trace = PROCESSTRACE_HANDLE { Value: trace.Value };
                 unsafe {
                     // Returns once the session is stopped.

@@ -145,13 +145,21 @@ pub fn pin_working_set(_min_bytes: usize) -> Result<(), String> {
     }
 }
 
+/// Nothing tells which program is a game in front here; Anabolic stays as
+/// it is.
+pub fn give_way(_on: bool) {}
+
+pub fn gives_way() -> bool {
+    false
+}
+
 pub fn set_current_thread_priority(priority: ThreadPriority) {
     let tid = unsafe { libc::gettid() } as libc::id_t;
     // getpriority can return -1 legitimately; errno tells.
     let current = unsafe { libc::getpriority(libc::PRIO_PROCESS, tid) };
     let wanted = match priority {
         ThreadPriority::BelowNormal => current + 5,
-        ThreadPriority::AboveNormal => current - 2,
+        ThreadPriority::AboveNormal | ThreadPriority::Urgent => current - 2,
         ThreadPriority::Background => {
             // Its disk reads wait for everyone else's too.
             const IOPRIO_WHO_PROCESS: i32 = 1;

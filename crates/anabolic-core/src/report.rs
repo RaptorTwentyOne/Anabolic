@@ -276,8 +276,14 @@ pub fn build(p: &Parts<'_>) -> String {
 
     if let Some(c) = p.crashes {
         let week = crate::sysinfo::now_filetime() - 7 * 86_400 * 10_000_000;
-        let recent: Vec<crate::crashes::Crash> =
-            c.crashes.iter().filter(|x| x.at >= week).cloned().collect();
+        // Hardware errors are in the checkup above, where they are the
+        // machine's own.
+        let recent: Vec<crate::crashes::Crash> = c
+            .crashes
+            .iter()
+            .filter(|x| x.at >= week && x.hardware.is_none())
+            .cloned()
+            .collect();
         let groups = crate::crashes::groups(&recent);
         let _ = writeln!(out, "\n## Crashes in the last 7 days");
         if groups.is_empty() {

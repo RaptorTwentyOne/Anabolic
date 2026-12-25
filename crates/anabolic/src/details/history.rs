@@ -47,7 +47,7 @@ impl HistoryView {
             .name("program-history".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::recorder::program_history(&dir, &wanted, 8));
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if spawned.is_ok() {
             self.reading = Some((name.to_string(), rx));

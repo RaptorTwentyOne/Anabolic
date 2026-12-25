@@ -4,6 +4,186 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
+## Unreleased
+
+Why did it stutter? A game's session is recorded from start to end, and
+each stutter says what it was spent on; the session fits on a card to
+share. Sound that dropped out is listed as Windows' audio engine saw it.
+A graphics card whose memory is full says so while it happens. The
+hardware's own error records are read, a virtual machine's vmmem says
+whose it is, a page shows what runs in WSL and Docker without a shell
+opened in either, and another answers what keeps the PC awake.
+
+- **Game sessions.** The Stutters page records a program's session: its
+  pace over the whole of it (average, 1 % and 0.1 % lows), a timeline,
+  and every stutter with what the late frame was spent on: the game's own
+  work (on its render thread or another, and in which module), the
+  graphics driver, reading files, a driver's interrupts, another program
+  on its processors, video memory being moved, or waiting. Stutters that
+  come at equal intervals say so ("every 5.5 s"). A session is set
+  against the same game's earlier ones, with what changed on the machine
+  in between (the graphics driver, Windows), and copies as text to paste
+  where you ask for help. Press Record a session beside a program's frame
+  times, or have every game recorded by itself while it is in front (off
+  by default; under Sessions, or in Settings). Read from the kernel's
+  events and its samples of the processors: no game is opened or touched.
+  Tried on a program made to hitch in four known ways.
+- **A session as a picture.** A session's report has *As a picture…*:
+  one card with its numbers, its pace over the session with a mark at
+  each stutter, what the stutters were spent on, and the machine's parts,
+  to save as a PNG or to copy and paste into a chat or a post. It is the
+  same sharp picture whatever the window's size. Nothing on it says whose
+  machine it is: no computer or user name, no monitor, none of the other
+  programs that ran.
+- **Energy.** A session's report says what the processor and the graphics
+  card drew while the game played, in watt-hours, with the average power
+  of each, from their own meters (the processor's energy counter,
+  NVIDIA's reading). The rest of the PC is not measured, and the report
+  says so.
+- **Video memory full.** When a graphics card's own memory is full, a
+  program keeps part of what it wanted there in system memory, which the
+  card reads across PCIe, many times slower: the game stutters, and
+  nothing on screen says why. Now a bar does: which program is short and
+  by how much, and which other program holds the most of the card's
+  memory, so that closing it makes room. With the window closed it is a
+  notification, and the Overview lists it. It is said once it has lasted
+  ten seconds; Settings › Warnings switches it off. The GPU page also
+  answers, before a game is started, whether one that needs so many
+  gigabytes would fit, and which programs to close when it would not.
+  Tried with a made-up full card: filling a real one makes whatever is
+  running stutter.
+- **What keeps the PC awake?** Performance › Sleep answers what `powercfg`
+  tells in four commands: who asks Windows to stay awake or to keep the
+  screen on (a program, a service by its own name, a driver), each with
+  the reason it gives; for a sound device's driver, the programs that have
+  sound running on it; whether the PC would go to sleep by itself at all,
+  and after how long; the timers set to wake it, the devices allowed to,
+  and what woke it the last times. Read from the kernel's own lists and
+  the System log; nothing is changed. Who asks, and the wake timers, are
+  told to administrators only. Compared with powercfg at the same moment
+  on one PC; what woke it is read as Windows describes its record, as no
+  PC at hand had slept.
+- **Sound dropouts.** The Stutters page lists the sound that dropped
+  out, as Windows' audio engine itself saw it: when, for how long, and
+  what broke: a program's stream that was empty when the engine came for
+  it, recorded sound a program did not take in time, or the sound device's
+  own stream, which carries every program's sound. Beside each are the
+  programs that were playing then (the engine names the stream, not whose
+  it is). A stutter says when sound dropped out with it, and a session's
+  report counts the dropouts while the game played and how many came with
+  a stutter. A stream that a program leaves running with nothing in it is
+  told apart and not counted, and so is the moment a sound begins or ends.
+  The engine writes nothing while sound flows, so listening costs nothing.
+  No program is opened and no sound is recorded: only that it was missing.
+  Tried on silent streams left unfed on purpose: each gap was found, at
+  its length.
+- **Anabolic stands back for a game.** While a game is in front or a
+  session is recorded, Anabolic gives up its high priority: where no
+  processor is free, its refreshes no longer run ahead of the game's
+  threads.
+- **Stutters**: the list goes on saying what a stutter was spent on after
+  the recording has ended, and keeps a program's name after it has exited.
+- A maximized window is no longer taken for a game where the taskbar
+  hides itself.
+- **Hardware errors.** Crashes lists what the hardware itself reported
+  to Windows: the processor's machine checks, memory errors, PCI Express
+  link errors with what is at the other end of the link (the graphics
+  card, an NVMe drive), a disk's bad blocks, operations it had to do again
+  or failed, drive resets, and file systems found corrupt. Each says
+  whether it was corrected and whether the part is this PC's own: an
+  error on a mounted disk image, a USB stick or a disk no longer attached
+  is told apart from one on the system drive, and a stream of them is one
+  line ("375 errors over 2 h"). Checkup has two new items over the last
+  30 days: hardware errors, and disk and file system errors on the PC's
+  own drives.
+- **What is in vmmem.** Windows shows a virtual machine as a process
+  called vmmem and does not say whose it is; one of Hyper-V's shows no
+  memory there at all. Anabolic names each: the process list's Description
+  reads "Virtual machine: " and Hyper-V's name for it (or WSL 2), and its
+  details show its state, how long it has run and the memory it holds;
+  for WSL the distributions running in it, the most it may take, and what
+  Linux itself does with the memory: how much its programs use and how
+  much is only files it keeps cached, which it gives back when asked
+  (often most of what vmmemWSL holds); and Docker's containers with the
+  memory of each. The Memory page lists the machines that are on with
+  what each holds: a Hyper-V machine's memory is in use and counted to no
+  process. Read from outside (Windows' list of what runs, Hyper-V's
+  management classes, WSL's own list and file share, Docker's engine):
+  nothing is run in a machine. Hyper-V's names need Anabolic run as
+  administrator, or an account in the Hyper-V Administrators group; WSL's
+  machine and what is in it are told to any account.
+- **WSL and Docker, looked into from outside.** Performance › Virtual
+  machines shows what runs in them and what it takes. Of WSL: what its
+  machine has in memory and what Windows has set aside for it (the commit
+  limit counts the second, and Windows takes out of memory what a machine
+  has not touched for long, so the two can be far apart), against what it
+  may take; what Linux does with it (programs, cached files, swap), its
+  load, and a warning when its programs wait for memory or for the disk.
+  Each distribution with what it is, what keeps it running (the programs
+  started from Windows in it: a terminal's shell, an editor's server,
+  Docker's own; WSL stops a distribution a few seconds after the last of
+  them ends), and the file on your drive that is its disk beside what
+  Linux uses in it: such a file only grows, and the page says when it is
+  gigabytes larger than its content, and how it is compacted. Of Docker:
+  every container with its share of the processors, its memory and limit,
+  what it sends, receives, reads and writes, its ports and its Compose
+  project; those that do not run; the file Docker keeps everything in; and
+  what it keeps there as `docker system df` counts it, with how much of it
+  nothing uses and Docker's command that removes that (Anabolic runs none
+  of them). And the processes in Linux as `ps` would list them, with
+  memory, processor share, command line and the container each belongs to.
+  All of it is read from outside, through the files a running distribution
+  shares with Windows and through Docker's engine: nothing is run in a
+  distribution or a container, and one that does not run is not started.
+  Reading a distribution's files counts for WSL as using it, so one in
+  which nothing of yours runs is read once and then left alone: it stops
+  as it would have, a minute later at worst.
+- **Whose window is this?** Drag the target beside the views onto any
+  window: its process is selected. The window manager is asked; no
+  process is opened.
+- **Report a problem** (Settings, and the palette) opens the bug form on
+  GitHub with this version, the system's and Anabolic's rights filled in.
+  Nothing is sent until you post it.
+- For assistants and the terminal: `record_session` and `get_sessions`,
+  `get_virtual_machines` (with `processes` for those in Linux and `space`
+  for what Docker keeps on disk), `get_sleep`, sound dropouts in
+  `get_stutters`, hardware errors in `get_crashes`, a full card in
+  `get_gpus`, and which machine a vmmem is in `get_process`; the prompt
+  "Why does the PC not sleep?"; `anabolic-cli session`, `sessions`,
+  `stutters`, `vms` (`--processes`, `--space`) and `awake`, and GPU memory
+  in `anabolic-cli program`.
+- **The window no longer freezes while Explorer hangs.** With the taskbar
+  not answering (Explorer crashed, or is busy), Anabolic's window stood
+  still until it did, up to 12 seconds: the notification area icon was
+  updated from the thread that draws the window. Now only the icon's own
+  thread talks to the taskbar.
+- **Explorer's menu no longer goes dead.** Its entries ran the program
+  that put them there and did nothing once that was gone (Anabolic moved
+  or removed), unless the settings at hand still knew of the menu. A start
+  now cares for a menu that is there whatever the settings say, so it runs
+  the Anabolic that started last, and the installer takes the entries
+  along as it removes Anabolic.
+- **"Who is using this?" asks Windows first.** Of a file, Windows itself
+  names the programs that have it open or loaded, a library a program runs
+  with among them, which a search of handles never found. Only those are
+  looked into for the handles, so a program that has nothing to do with
+  the file (a game, say) is not opened to learn that. Any other search
+  still reads the handles of every program, and now leaves alone what is
+  listed under Skip wherever it starts (one started from Explorer's menu
+  or with `--find` ignored the list), keeps that list from one run to the
+  next, and never opens anti-cheat software.
+- XIGNCODE3's helper program (`xxd-0.xem`) is known as anti-cheat
+  software: Game mode, limits and searches leave it alone like the others.
+- **stalls.log names what the window waited for.** When the window is late
+  by more than 150 ms, the call stack of its thread is written beside the
+  line, and lines for waits that were not stalls (a hidden window, the PC
+  asleep) are gone.
+- **Crashes** reads each report and dump once: reading the list again no
+  longer reads every file again (2.5 GB of reads a day on one PC).
+- Each release now has the symbols of its Windows programs beside it
+  (`anabolic-…-windows-x64-symbols.zip`): with them a debugger names the
+  frames of a crash dump of that release, and the addresses in stalls.log.
+
 ## 0.8.5 (2026-12-16)
 
 The GPU in full: who holds its video memory and what had to be kept out

@@ -152,6 +152,10 @@ pub struct FindReport {
     pub handles: usize,
     /// (name, pid, why)
     pub skipped: Vec<(Arc<str>, u32, String)>,
+    /// The query was a file's path and the system itself could be asked
+    /// who has it open or loaded (Windows): these processes, and only they
+    /// were looked into.
+    pub users: Option<Vec<(u32, Arc<str>)>>,
     pub took: Duration,
 }
 
@@ -184,7 +188,11 @@ pub enum InspectRequest {
     },
     FindHandles {
         query: String,
+        /// The names of programs to leave alone.
         exclude: Vec<String>,
+        /// Parts of the names of programs that are never looked into:
+        /// anti-cheat software.
+        never: Vec<String>,
     },
     /// What the process' threads wait for; `first` is analysed first (the
     /// thread of a window that is not responding). Runs on a thread of its
@@ -349,16 +357,18 @@ impl Inspector {
                                     &[key.pid, std::process::id()],
                                 ),
                             },
-                            InspectRequest::FindHandles { query, exclude } => {
-                                match bench.find(&query, &exclude) {
-                                    Ok(report) => Inspection::Found(Arc::new(report)),
-                                    Err(error) => Inspection::Failed {
-                                        key: None,
-                                        what: format!("search for \"{query}\""),
-                                        error,
-                                    },
-                                }
-                            }
+                            InspectRequest::FindHandles {
+                                query,
+                                exclude,
+                                never,
+                            } => match bench.find(&query, &exclude, &never) {
+                                Ok(report) => Inspection::Found(Arc::new(report)),
+                                Err(error) => Inspection::Failed {
+                                    key: None,
+                                    what: format!("search for \"{query}\""),
+                                    error,
+                                },
+                            },
                             InspectRequest::WhyAlive { key } => Inspection::WhyAlive {
                                 key,
                                 report: crate::ending::why_alive(key).map(Arc::new),

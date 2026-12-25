@@ -38,6 +38,9 @@ raw-window-handle = "0.6"
 ron = "0.12"
 
 [target.'cfg(windows)'.dependencies]
+# A session's card, written as a picture (picture.rs). Already built for
+# the clipboard.
+png = "0.18"
 # Direct3D 12 only: see wgpu_options in main.rs.
 wgpu = { version = "30", default-features = false, features = ["dx12"] }
 
@@ -60,6 +63,7 @@ features = [
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",

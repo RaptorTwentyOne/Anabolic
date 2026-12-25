@@ -31,8 +31,8 @@ use windows::Win32::System::Diagnostics::Debug::{
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowTextW,
-    GetWindowThreadProcessId, IsHungAppWindow, IsWindowVisible, WS_CAPTION,
+    EnumWindows, GW_OWNER, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+    InternalGetWindowText, IsHungAppWindow, IsWindowVisible, WS_CAPTION,
 };
 use windows::core::{BOOL, s, w};
 
@@ -95,8 +95,10 @@ pub fn hung_windows() -> Vec<HungWindow> {
         if !unsafe { IsHungAppWindow(hwnd) }.as_bool() {
             return BOOL(1);
         }
+        // Read where Windows keeps it: GetWindowText would ask a window of
+        // this process itself, and wait for the very thread that hangs.
         let mut title = [0u16; 256];
-        let len = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+        let len = unsafe { InternalGetWindowText(hwnd, &mut title) }.max(0) as usize;
         if len == 0 {
             return BOOL(1);
         }

@@ -96,7 +96,14 @@ built, whether the same file is still installed, and the drivers on the stack. N
 with a summary by program: how many times, the latest and the module most of its crashes were \
 in. Filter by program. Use it when a program keeps closing, \
 a game crashes to the desktop, the screen goes black for a moment or the PC restarted with a \
-blue screen; get_boot_history says how each session ended. It only reads."
+blue screen; get_boot_history says how each session ended. Hardware error records are in the \
+same list (what: Hardware error): what the processor, memory and PCI Express links reported \
+through WHEA, with the device at the other end of the link; a disk's bad blocks, failed or \
+repeated operations and resets; and file systems found corrupt. Each says which part it was \
+(hardware.part), whether that part is this PC's own (hardware.this_pcs_own: false for a USB or \
+virtual disk, absent when the disk is not attached any more; errors of a mounted image that was \
+taken away look like a dying drive and are not one), whether it was corrected, and how many \
+events the line stands for (times). It only reads."
 } else {
     "Lists what crashed, from systemd-coredump: every program that stopped on a signal that \
 leaves a core (a segmentation fault, an abort), newest first, with the signal in words and \
@@ -112,7 +119,8 @@ pub struct CrashArgs {
     /// Only this program's: part of its name, any case (say "chrome").
     pub program: Option<String>,
     /// Only what went away: crashes, hangs that ended a program, driver
-    /// resets and stop errors; not stalls or leak warnings.
+    /// resets, stop errors, and hardware errors on this PC's own parts that
+    /// were not corrected; not stalls or leak warnings.
     pub serious_only: Option<bool>,
 }
 
@@ -141,12 +149,28 @@ fn crash_row(c: &anabolic_core::crashes::Crash) -> Value {
     if let Some(cause) = anabolic_core::crashes::cause(c) {
         row["cause"] = json!(cause);
     }
-    if let Some(code) = c.code {
+    if let Some(h) = c.hardware {
+        // The code is the event's id in the System log.
+        if let Some(id) = c.code {
+            row["event"] = json!(id);
+        }
+        let mut hardware = json!({
+            "part": h.part.label(),
+            "corrected": h.corrected,
+        });
+        if let Some(own) = h.own {
+            hardware["this_pcs_own"] = json!(own);
+        }
+        row["hardware"] = hardware;
+    } else if let Some(code) = c.code {
         row["code"] = json!(if cfg!(windows) {
             format!("0x{code:08X}")
         } else {
             code.to_string()
         });
+    }
+    if c.burst > 1 {
+        row["times"] = json!(c.burst);
     }
     if let Some(o) = c.offset {
         row["offset"] = json!(format!("0x{o:X}"));
@@ -645,7 +669,7 @@ impl AnabolicMcp {
         let kept: Vec<&anabolic_core::crashes::Crash> = read
             .crashes
             .iter()
-            .filter(|c| !serious || c.kind.serious())
+            .filter(|c| !serious || c.serious())
             .filter(|c| {
                 wanted
                     .as_deref()

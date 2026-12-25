@@ -108,7 +108,7 @@ pub(super) fn network_tab(
             rows.len(),
             sel.connections.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.label(
             RichText::new(format!("{summary}  ·  click one for its details"))

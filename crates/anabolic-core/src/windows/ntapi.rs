@@ -359,6 +359,15 @@ unsafe extern "system" {
         return_length: *mut u32,
     ) -> NTSTATUS;
 
+    /// The kernel's power information of a level, written to `output`.
+    pub fn NtPowerInformation(
+        level: u32,
+        input: *const c_void,
+        input_length: u32,
+        output: *mut c_void,
+        output_length: u32,
+    ) -> NTSTATUS;
+
     pub fn NtQueryInformationProcess(
         process: HANDLE,
         class: u32,
@@ -380,6 +389,14 @@ unsafe extern "system" {
         info: *mut c_void,
         length: u32,
         return_length: *mut u32,
+    ) -> NTSTATUS;
+
+    pub fn NtQueryInformationFile(
+        file: HANDLE,
+        io_status: *mut c_void,
+        info: *mut c_void,
+        length: u32,
+        class: u32,
     ) -> NTSTATUS;
 
     pub fn NtSuspendProcess(process: HANDLE) -> NTSTATUS;

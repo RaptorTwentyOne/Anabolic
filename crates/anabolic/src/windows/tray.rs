@@ -7,11 +7,18 @@
 //! running (the history is recorded, rules applied); the icon brings the
 //! window back or quits. A thread of its own owns a hidden window that
 //! receives the icon's clicks, so they work while the UI thread sleeps.
+//!
+//! That thread is also the only one that talks to the taskbar. A
+//! Shell_NotifyIcon call waits for Explorer's answer for as long as
+//! Explorer takes: against a taskbar that did not answer for 20 seconds,
+//! one call came back after 19.6. Made from the UI thread, as they once
+//! were, such calls froze the window whenever Explorer hung. The UI thread
+//! now leaves what it wants shown (`Asks`) and goes on.
 
-use std::cell::RefCell;
-use std::sync::Arc;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use eframe::egui;
@@ -48,24 +55,71 @@ pub enum TrayEvent {
 pub struct Tray {
     hwnd: isize,
     events: Receiver<TrayEvent>,
-    meter: RefCell<Meter>,
-    readded: Arc<AtomicBool>,
     /// The icon is in the notification area (see `present`).
     present: Arc<AtomicBool>,
+    asks: Arc<Asks>,
+    /// The icon's size in pixels: the meter's levels are counted in them.
+    size: usize,
+    /// What was asked for last: the same is not asked for again.
+    meter_asked: Cell<Option<Level>>,
+    tip_asked: RefCell<String>,
 }
 
-/// The CPU meter drawn into the icon (see `meter`).
+/// The meter's level and whether it is the hot colour; None: the plain logo.
+type Level = Option<(usize, bool)>;
+
+/// What the UI thread wants the icon to show, left here for the icon's
+/// thread. The newest meter and text replace the ones before: a taskbar
+/// that was long in answering finds one thing to do afterwards, not a
+/// queue of them.
+#[derive(Default)]
+struct Asks {
+    wanted: Mutex<Wanted>,
+    /// A WM_ASKED is on its way to the icon's window.
+    posted: AtomicBool,
+}
+
+#[derive(Default)]
+struct Wanted {
+    meter: Option<Level>,
+    tip: Option<String>,
+    notes: Vec<Note>,
+}
+
+struct Note {
+    title: String,
+    text: String,
+    warning: bool,
+}
+
+impl Wanted {
+    fn note(&mut self, note: Note) {
+        // Kept for a taskbar that does not answer: the oldest give way.
+        if self.notes.len() >= MAX_NOTES {
+            self.notes.remove(0);
+        }
+        self.notes.push(note);
+    }
+}
+
+/// The CPU meter drawn into the icon (see `meter`), kept by the icon's
+/// thread.
 struct Meter {
     /// The logo's pixels at the icon's size, RGBA; empty when unreadable.
     logo: Vec<u8>,
     size: usize,
-    /// The level and colour shown; None while the plain logo is.
-    shown: Option<(usize, bool)>,
+    want: Level,
+    /// What the icon shows.
+    shown: Level,
     /// The icon drawn last, destroyed once replaced.
     icon: HICON,
 }
 
 const WM_TRAY: u32 = WM_APP + 1;
+/// The UI thread has left something in `Asks`.
+const WM_ASKED: u32 = WM_APP + 2;
+/// Notifications kept while the taskbar does not answer.
+const MAX_NOTES: usize = 4;
 const ICON_ID: u32 = 1;
 const OPEN: usize = 1;
 const QUIT: usize = 2;
@@ -85,10 +139,11 @@ struct State {
     /// Sent to every top-level window when Explorer (re)starts: the icon
     /// has to be added again.
     taskbar_created: u32,
-    /// The icon was added again with the plain logo: the meter has to be
-    /// drawn again.
-    readded: Arc<AtomicBool>,
     present: Arc<AtomicBool>,
+    asks: Arc<Asks>,
+    meter: RefCell<Meter>,
+    /// The text set last, set again on an icon added anew.
+    tip: RefCell<String>,
 }
 
 /// Copies `text` into a fixed, nul-terminated buffer, cut to fit.
@@ -235,21 +290,104 @@ fn add_icon(hwnd: HWND, icon: HICON) -> bool {
     true
 }
 
-/// Puts the icon back into a notification area made anew, or tries again
-/// in a moment when there is none yet.
+/// Puts the icon into the notification area, at the start and into one
+/// made anew, or tries again in a moment when there is none yet.
 fn put_back(hwnd: HWND, state: &State) {
     let added = add_icon(hwnd, state.icon);
     state.present.store(added, Ordering::Relaxed);
     unsafe {
         if added {
             let _ = KillTimer(Some(hwnd), RETRY);
-            // Drawn with the plain logo: the meter has to be drawn again.
-            state.readded.store(true, Ordering::Relaxed);
         } else {
             SetTimer(Some(hwnd), RETRY, RETRY_MS, None);
         }
     }
-    state.ctx.request_repaint();
+    if added {
+        // Added with the plain logo and name: the meter and the text follow.
+        state.meter.borrow_mut().shown = None;
+        show_meter(hwnd, state);
+        let tip = state.tip.borrow().clone();
+        if !tip.is_empty() {
+            show_tip(hwnd, &tip);
+        }
+    }
+    crate::repaint(&state.ctx);
+}
+
+/// Draws the meter wanted into the icon, unless it is what shows. Nothing
+/// of `state` is borrowed while the taskbar is told: a message sent to
+/// this window meanwhile comes in through `window_proc`, on this thread.
+fn show_meter(hwnd: HWND, state: &State) {
+    let (want, icon) = {
+        let meter = state.meter.borrow();
+        if meter.logo.is_empty() || meter.want == meter.shown {
+            return;
+        }
+        let pixels = match meter.want {
+            Some((level, hot)) => crate::meter::draw(&meter.logo, meter.size, level, hot),
+            None => meter.logo.clone(),
+        };
+        let Some(icon) = icon_from(&pixels, meter.size as i32) else {
+            return;
+        };
+        (meter.want, icon)
+    };
+    let mut d = data(hwnd);
+    d.uFlags = NIF_ICON;
+    d.hIcon = icon;
+    let told = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) }.as_bool();
+    // Not told (no taskbar just now): what shows is still the one before.
+    let spare = if told {
+        let mut meter = state.meter.borrow_mut();
+        meter.shown = want;
+        std::mem::replace(&mut meter.icon, icon)
+    } else {
+        icon
+    };
+    if !spare.is_invalid() {
+        unsafe {
+            let _ = DestroyIcon(spare);
+        }
+    }
+}
+
+/// The text shown when the pointer rests on the icon.
+fn show_tip(hwnd: HWND, text: &str) {
+    let mut d = data(hwnd);
+    d.uFlags = NIF_TIP | NIF_SHOWTIP;
+    fill(&mut d.szTip, text);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+    }
+}
+
+/// Carries out what the UI thread has asked for since the last time.
+fn serve(hwnd: HWND, state: &State) {
+    // First: whatever is asked from here on posts again.
+    state.asks.posted.store(false, Ordering::SeqCst);
+    let wanted = std::mem::take(&mut *state.asks.wanted.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(level) = wanted.meter {
+        state.meter.borrow_mut().want = level;
+        show_meter(hwnd, state);
+    }
+    if let Some(tip) = wanted.tip {
+        show_tip(hwnd, &tip);
+        *state.tip.borrow_mut() = tip;
+    }
+    for note in wanted.notes {
+        let mut d = data(hwnd);
+        d.uFlags = NIF_INFO;
+        fill(&mut d.szInfoTitle, &note.title);
+        fill(&mut d.szInfo, &note.text);
+        d.dwInfoFlags = if note.warning {
+            NIIF_WARNING
+        } else {
+            NIIF_INFO
+        } | NIIF_RESPECT_QUIET_TIME;
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        }
+    }
 }
 
 fn open(state: &State) {
@@ -285,7 +423,7 @@ fn menu(hwnd: HWND, state: &State) {
             OPEN => open(state),
             QUIT => {
                 let _ = state.events.send(TrayEvent::Quit);
-                state.ctx.request_repaint();
+                crate::repaint(&state.ctx);
             }
             _ => {}
         }
@@ -320,6 +458,10 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_ASKED => {
+            serve(hwnd, state);
+            LRESULT(0)
+        }
         WM_TIMER if wparam.0 == RETRY => {
             put_back(hwnd, state);
             LRESULT(0)
@@ -341,10 +483,11 @@ impl Tray {
     pub fn start(ctx: egui::Context) -> Option<Tray> {
         let (events, rx) = mpsc::channel();
         let (ready, ready_rx) = mpsc::channel::<Option<isize>>();
-        let readded = Arc::new(AtomicBool::new(false));
-        let readded_too = readded.clone();
         let present = Arc::new(AtomicBool::new(false));
         let present_too = present.clone();
+        let asks = Arc::new(Asks::default());
+        let asks_too = asks.clone();
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
         let spawned = std::thread::Builder::new()
             .name("anabolic-tray".into())
             .spawn(move || unsafe {
@@ -402,41 +545,46 @@ impl Tray {
                     ctx,
                     icon,
                     taskbar_created,
-                    readded: readded_too,
                     present: present_too,
+                    asks: asks_too,
+                    meter: RefCell::new(Meter {
+                        logo: logo_pixels(size).unwrap_or_default(),
+                        size: size.max(0) as usize,
+                        want: None,
+                        shown: None,
+                        icon: HICON::default(),
+                    }),
+                    tip: RefCell::new(String::new()),
                 }));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
-                if add_icon(hwnd, icon) {
-                    (*state).present.store(true, Ordering::Relaxed);
-                } else {
-                    // No taskbar yet: tried again until there is one.
-                    SetTimer(Some(hwnd), RETRY, RETRY_MS, None);
-                }
+                // Before the icon is asked for: the UI thread waits for this,
+                // and must not wait for a taskbar that is slow to answer.
                 let _ = ready.send(Some(hwnd.0 as isize));
+                put_back(hwnd, &*state);
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(state));
+                let state = Box::from_raw(state);
+                let drawn = state.meter.borrow().icon;
+                if !drawn.is_invalid() {
+                    let _ = DestroyIcon(drawn);
+                }
             });
         if spawned.is_err() {
             return None;
         }
         let hwnd = ready_rx.recv_timeout(Duration::from_secs(3)).ok()??;
-        let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
         Some(Tray {
             hwnd,
             events: rx,
-            meter: RefCell::new(Meter {
-                logo: logo_pixels(size).unwrap_or_default(),
-                size: size.max(0) as usize,
-                shown: None,
-                icon: HICON::default(),
-            }),
-            readded,
             present,
+            asks,
+            size: size.max(0) as usize,
+            meter_asked: Cell::new(None),
+            tip_asked: RefCell::new(String::new()),
         })
     }
 
@@ -446,41 +594,24 @@ impl Tray {
         self.present.load(Ordering::Relaxed)
     }
 
+    /// Leaves something for the icon's thread to show, and tells it. Never
+    /// waits for it: it may itself be waiting for the taskbar.
+    fn ask(&self, set: impl FnOnce(&mut Wanted)) {
+        set(&mut self.asks.wanted.lock().unwrap_or_else(|e| e.into_inner()));
+        if !self.asks.posted.swap(true, Ordering::SeqCst)
+            && unsafe { PostMessageW(Some(self.hwnd()), WM_ASKED, WPARAM(0), LPARAM(0)) }.is_err()
+        {
+            self.asks.posted.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// The CPU meter at `cpu` percent, or the plain logo for None. Redrawn
     /// only when the bar moves a step.
     pub fn cpu(&self, cpu: Option<f32>) {
-        let mut meter = self.meter.borrow_mut();
-        if meter.logo.is_empty() {
-            return;
+        let want = cpu.map(|c| (crate::meter::level(c, self.size), c >= 90.0));
+        if self.meter_asked.replace(Some(want)) != Some(want) {
+            self.ask(|w| w.meter = Some(want));
         }
-        let want = cpu.map(|c| (crate::meter::level(c, meter.size), c >= 90.0));
-        if self.readded.swap(false, Ordering::Relaxed) {
-            meter.shown = None;
-            if want.is_none() {
-                return;
-            }
-        }
-        if want == meter.shown {
-            return;
-        }
-        let pixels = match want {
-            Some((level, hot)) => crate::meter::draw(&meter.logo, meter.size, level, hot),
-            None => meter.logo.clone(),
-        };
-        let Some(icon) = icon_from(&pixels, meter.size as i32) else {
-            return;
-        };
-        let mut d = data(self.hwnd());
-        d.uFlags = NIF_ICON;
-        d.hIcon = icon;
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-            if !meter.icon.is_invalid() {
-                let _ = DestroyIcon(meter.icon);
-            }
-        }
-        meter.icon = icon;
-        meter.shown = want;
     }
 
     fn hwnd(&self) -> HWND {
@@ -493,24 +624,22 @@ impl Tray {
 
     /// The text shown when the pointer rests on the icon.
     pub fn tip(&self, text: &str) {
-        let mut d = data(self.hwnd());
-        d.uFlags = NIF_TIP | NIF_SHOWTIP;
-        fill(&mut d.szTip, text);
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
+        if *self.tip_asked.borrow() == text {
+            return;
         }
+        text.clone_into(&mut self.tip_asked.borrow_mut());
+        self.ask(|w| w.tip = Some(text.to_string()));
     }
 
     /// A notification from the icon; quiet while Windows' focus assist is.
     pub fn notify(&self, title: &str, text: &str, warning: bool) {
-        let mut d = data(self.hwnd());
-        d.uFlags = NIF_INFO;
-        fill(&mut d.szInfoTitle, title);
-        fill(&mut d.szInfo, text);
-        d.dwInfoFlags = if warning { NIIF_WARNING } else { NIIF_INFO } | NIIF_RESPECT_QUIET_TIME;
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &d);
-        }
+        self.ask(|w| {
+            w.note(Note {
+                title: title.to_string(),
+                text: text.to_string(),
+                warning,
+            });
+        });
     }
 }
 
@@ -519,10 +648,6 @@ impl Drop for Tray {
         // The thread removes the icon and ends with its window.
         unsafe {
             let _ = PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0));
-            let icon = self.meter.get_mut().icon;
-            if !icon.is_invalid() {
-                let _ = DestroyIcon(icon);
-            }
         }
     }
 }
@@ -543,5 +668,24 @@ mod tests {
             let _ = DestroyIcon(icon);
         }
         assert_eq!(back, drawn);
+    }
+
+    #[test]
+    fn what_is_left_for_a_slow_taskbar_stays_small() {
+        let mut wanted = Wanted::default();
+        for n in 0..10 {
+            // What the UI thread does on each change, while nobody takes it.
+            wanted.meter = Some(Some((n, false)));
+            wanted.tip = Some(format!("CPU {n} %"));
+            wanted.note(Note {
+                title: format!("alert {n}"),
+                text: String::new(),
+                warning: true,
+            });
+        }
+        assert_eq!(wanted.meter, Some(Some((9, false))));
+        assert_eq!(wanted.tip.as_deref(), Some("CPU 9 %"));
+        let titles: Vec<&str> = wanted.notes.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, ["alert 6", "alert 7", "alert 8", "alert 9"]);
     }
 }

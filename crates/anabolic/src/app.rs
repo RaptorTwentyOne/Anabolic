@@ -40,6 +40,8 @@ mod exits;
 mod inspect;
 pub(crate) mod mcp;
 mod places;
+#[cfg(windows)]
+mod sessions;
 mod settings_page;
 mod update;
 mod window;
@@ -59,6 +61,38 @@ pub(crate) fn own_exe() -> Option<String> {
     std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
+}
+
+/// What a start does about Explorer's menu: whether it is on, and whether
+/// it is to be pointed at this program. The menu belongs to the Anabolic
+/// that started last. It follows when Anabolic moved (an update, a new
+/// folder); and one that is there without these settings knowing (they
+/// were lost, or a copy with settings of its own put it there) is cared
+/// for like any other, so that it never runs a program that is gone.
+#[cfg(windows)]
+fn menu_care(wanted: bool, registered: Option<&str>, own: &str) -> (bool, bool) {
+    let on = wanted || registered.is_some();
+    let here = registered.is_some_and(|exe| exe.eq_ignore_ascii_case(own));
+    (on, on && !here)
+}
+
+/// The names listed under Skip in the Find window.
+fn skip_names(list: &str) -> Vec<String> {
+    list.split(',')
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+/// A search for `query` among the handles: wherever it starts (the Find
+/// window, Explorer's menu, a link), it leaves alone what is listed under
+/// Skip, and anti-cheat software always.
+fn find_request(query: String, skip: &str) -> InspectRequest {
+    InspectRequest::FindHandles {
+        query,
+        exclude: skip_names(skip),
+        never: crate::gamemode::anti_cheat(),
+    }
 }
 
 /// What a confirmation dialog is guarding.
@@ -141,7 +175,6 @@ struct FindView {
     /// Put the cursor in the query field on the next frame.
     focus: bool,
     query: String,
-    exclude: String,
     pending: bool,
     report: Option<Arc<FindReport>>,
 }
@@ -195,6 +228,10 @@ pub struct App {
     devices: crate::devices_view::DevicesView,
     /// What costs speed, read now and then for the Overview.
     checkup: crate::checkup_view::CheckupView,
+    /// The virtual machines, read while a page shows them.
+    vms: crate::vms_view::VmsView,
+    /// What keeps the PC awake, read while its page shows.
+    awake: crate::awake_view::AwakeView,
     /// The process details' profiler.
     profile_view: crate::details::ProfileView,
     memory_view: crate::details::MemoryView,
@@ -226,6 +263,18 @@ pub struct App {
     /// What draws the window: the GPU, or Windows' software renderer.
     renderer: Option<String>,
     game_mode: crate::gamemode::GameMode,
+    /// The game in front, read once a refresh.
+    front_game: Option<(ProcKey, Arc<str>)>,
+    front_seq: u64,
+    /// Recording games' sessions by themselves.
+    #[cfg(windows)]
+    session_watch: crate::session_watch::SessionWatch,
+    /// Where sessions are kept.
+    #[cfg(windows)]
+    sessions_dir: Option<std::path::PathBuf>,
+    /// The number of the last recording's ending that was taken in.
+    #[cfg(windows)]
+    session_told: u64,
     standby: crate::standby::Cleaner,
     /// A VirusTotal key being typed into Settings.
     vt_key: String,
@@ -260,6 +309,8 @@ pub struct App {
     toasts: Toasts,
     alert: Option<MemoryAlert>,
     alert_dismissed: bool,
+    /// A graphics card whose own memory is full.
+    vram: crate::vram_alert::VramAlert,
     elevated: bool,
     hardening: Vec<HardeningItem>,
     cpu_name: String,
@@ -463,14 +514,20 @@ impl App {
             settings.tab = Tab::Startup;
             startup.show_everything = true;
         }
-        // Explorer's menu follows Anabolic when it moved (an update, a new
-        // folder).
+        // Explorer's menu, when it is there, runs this Anabolic (see
+        // `menu_care`). A second Anabolic leaves that to the first, and so
+        // does one started with a data folder of its own, as a test is.
         #[cfg(windows)]
-        if settings.explorer_menu
+        if !args.iter().any(|a| a == "--new")
+            && std::env::var_os("ANABOLIC_DATA_DIR").is_none()
             && let Some(exe) = own_exe()
-            && anabolic_core::shellmenu::registered().as_deref() != Some(exe.as_str())
         {
-            let _ = anabolic_core::shellmenu::register(&exe);
+            let registered = anabolic_core::shellmenu::registered();
+            let (on, point) = menu_care(settings.explorer_menu, registered.as_deref(), &exe);
+            if point {
+                let _ = anabolic_core::shellmenu::register(&exe);
+            }
+            settings.explorer_menu = on;
         }
         let mut devices = crate::devices_view::DevicesView::default();
         devices.interrupts = args.iter().any(|a| a == "--interrupts");
@@ -582,6 +639,8 @@ impl App {
                 Some("displays") => perf_view = PerfView::Displays,
                 Some("devices") => perf_view = PerfView::Devices,
                 Some("checkup") => perf_view = PerfView::Checkup,
+                Some("sleep") => perf_view = PerfView::Sleep,
+                Some("vms") => perf_view = PerfView::Vms,
                 Some("sensors") => perf_view = PerfView::Sensors,
                 Some(v) if v.starts_with("disk") => {
                     if let Ok(n) = v[4..].parse() {
@@ -681,7 +740,7 @@ impl App {
                 recorder: recorder_config(&settings),
                 ..Default::default()
             },
-            move || crate::stalls::wake(&repaint),
+            move || crate::repaint(&repaint),
         );
         let mcp_state = mcp::McpState::new(
             &collector,
@@ -691,22 +750,19 @@ impl App {
             serves_mcp,
         );
         let repaint = cc.egui_ctx.clone();
-        let (actions, outcomes) = ActionRunner::start(move || crate::stalls::wake(&repaint));
+        let (actions, outcomes) = ActionRunner::start(move || crate::repaint(&repaint));
         if !settings.blocked.is_empty() {
             actions.run(Action::QueryFirewall(settings.blocked.clone()));
         }
         actions.run(Action::SignIn(None));
         let repaint = cc.egui_ctx.clone();
-        let (inspector, inspections) = Inspector::start(move || crate::stalls::wake(&repaint));
+        let (inspector, inspections) = Inspector::start(move || crate::repaint(&repaint));
         if let Some(query) = &find_query {
-            inspector.request(InspectRequest::FindHandles {
-                query: query.clone(),
-                exclude: Vec::new(),
-            });
+            inspector.request(find_request(query.clone(), &settings.find_skip));
         }
         let repaint = cc.egui_ctx.clone();
         let (service_watch, service_events) =
-            anabolic_core::services::ServiceWatch::start(move || crate::stalls::wake(&repaint));
+            anabolic_core::services::ServiceWatch::start(move || crate::repaint(&repaint));
         // `--service-new`, `--service-edit NAME`, `--service-delete NAME`:
         // the Services page with its dialog open (screenshots, tests).
         let mut service_dialog = None;
@@ -732,7 +788,7 @@ impl App {
         }
         let repaint = cc.egui_ctx.clone();
         let (startup_watch, startup_events) =
-            anabolic_core::startup::StartupWatch::start(move || crate::stalls::wake(&repaint));
+            anabolic_core::startup::StartupWatch::start(move || crate::repaint(&repaint));
         let mut zombie_view = ZombieView::default();
         if args.iter().any(|a| a == "--zombies") {
             zombie_view.pending = true;
@@ -779,6 +835,8 @@ impl App {
             crashes,
             devices,
             checkup: Default::default(),
+            vms: Default::default(),
+            awake: Default::default(),
             profile_view: Default::default(),
             memory_view: Default::default(),
             history_view: Default::default(),
@@ -802,6 +860,14 @@ impl App {
             displays_at: None,
             renderer: None,
             game_mode: Default::default(),
+            front_game: None,
+            front_seq: 0,
+            #[cfg(windows)]
+            session_watch: Default::default(),
+            #[cfg(windows)]
+            sessions_dir: crate::data_dir().map(|d| d.join("sessions")),
+            #[cfg(windows)]
+            session_told: 0,
             standby: Default::default(),
             vt_key: String::new(),
             uploads: Vec::new(),
@@ -822,6 +888,7 @@ impl App {
             toasts: Toasts::default(),
             alert: None,
             alert_dismissed: false,
+            vram: Default::default(),
             elevated,
             hardening,
             cpu_name: anabolic_core::sysinfo::cpu_name().unwrap_or_default(),
@@ -1250,6 +1317,7 @@ impl App {
             self.snapshot = latest;
             self.table.dirty = true;
             self.update_alert();
+            self.update_vram();
             self.update_runaways();
             // Wait for the second sample, when CPU figures (and thus the sort) settle.
             if let Some(pid) = self.pending_pid
@@ -1388,6 +1456,23 @@ impl App {
         });
     }
 
+    /// Whether a graphics card's own memory is full, and who is short.
+    fn update_vram(&mut self) {
+        let full = if self.settings.vram_alert {
+            anabolic_core::vram::full(&self.snapshot, self.vram.is_full())
+        } else {
+            None
+        };
+        // A made-up one, for trying the notice without filling a card.
+        #[cfg(debug_assertions)]
+        let full = if std::env::var_os("ANABOLIC_TEST_VRAM").is_some() {
+            crate::vram_alert::sample(&self.snapshot)
+        } else {
+            full
+        };
+        self.vram.update(full, Instant::now());
+    }
+
     /// Programs in many copies; a notification for a new one while the
     /// window is closed, the bar while it is open.
     fn update_runaways(&mut self) {
@@ -1457,6 +1542,7 @@ fn recorder_config(settings: &Settings) -> Option<RecorderConfig> {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let _busy = crate::stalls::busy();
         let started = Instant::now();
         self.disk_health.tick(ui.ctx());
         crate::vt::init(ui.ctx());
@@ -1474,6 +1560,32 @@ impl eframe::App for App {
         let checkup_shown =
             seen && self.settings.tab == Tab::Performance && self.perf_view == PerfView::Checkup;
         self.checkup.tick(ui.ctx(), checkup_shown);
+        let awake_shown =
+            seen && self.settings.tab == Tab::Performance && self.perf_view == PerfView::Sleep;
+        self.awake.tick(ui.ctx(), awake_shown);
+        // The virtual machines: on their own page, on the Memory page
+        // where one runs, and in the details of a process that is one's.
+        let vm_looked_at = (self.settings.tab == Tab::Processes && self.settings.show_details)
+            .then_some(self.table.selected)
+            .flatten()
+            .and_then(|key| self.snapshot.find(key))
+            .and_then(anabolic_core::vms::of_process)
+            .map(|(which, _)| which);
+        let vms_page =
+            seen && self.settings.tab == Tab::Performance && self.perf_view == PerfView::Vms;
+        let vms_shown = seen
+            && (vm_looked_at.is_some()
+                || vms_page
+                || (self.settings.tab == Tab::Performance
+                    && self.perf_view == PerfView::Memory
+                    && crate::vms_view::any(&self.snapshot)));
+        self.vms.tick(
+            ui.ctx(),
+            vms_shown,
+            vms_page,
+            vm_looked_at.as_ref(),
+            &self.snapshot,
+        );
         crate::bench::frame(ui.ctx(), frame.info().cpu_usage, self.ui_time);
         let page = match self.settings.tab {
             Tab::Overview => "Overview".to_string(),
@@ -1616,6 +1728,15 @@ impl eframe::App for App {
                 )
                 .show(ui, |ui| self.alert_bar(ui, &mut cmds));
         }
+        if !self.vram.dismissed && self.vram.shown(Instant::now()).is_some() {
+            egui::Panel::top("vram-alert")
+                .frame(
+                    Frame::new()
+                        .fill(theme::BAD_FILL)
+                        .inner_margin(Margin::symmetric(10, 5)),
+                )
+                .show(ui, |ui| self.vram_bar(ui, &mut cmds));
+        }
         if self.update.bar_wanted() {
             egui::Panel::top("update")
                 .frame(
@@ -1648,6 +1769,7 @@ impl eframe::App for App {
                         runaways: &self.runaways,
                         leaks: self.growth.leaks(),
                         memory_alert: self.alert.as_ref().map(|a| (a.what, a.pct)),
+                        vram_full: self.vram.shown(Instant::now()),
                         elevated: self.elevated,
                         relaunching: self.relaunching,
                         watched_ports: &self.settings.watched_ports,
@@ -1720,6 +1842,7 @@ impl eframe::App for App {
                                         cmdlines: &self.cmdlines,
                                         services: self.services.list.as_deref(),
                                     },
+                                    &self.vms,
                                     &mut cmds,
                                 ),
                                 (None, None) => {}
@@ -1755,6 +1878,8 @@ impl eframe::App for App {
                         &mut self.disk_health,
                         &mut self.devices,
                         &mut self.checkup,
+                        &mut self.vms,
+                        &mut self.awake,
                         &mut cmds,
                     );
                 });
@@ -1822,6 +1947,7 @@ impl eframe::App for App {
                         &self.snapshot,
                         self.elevated,
                         &mut self.settings.watch_stutters,
+                        &mut self.settings.record_sessions,
                         self.relaunching,
                         &mut cmds,
                     );
@@ -1981,7 +2107,8 @@ impl eframe::App for App {
         self.ui_time = started.elapsed();
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let _busy = self.stalls.pass(seen(ctx, frame));
         self.tick(ctx);
     }
 
@@ -1992,6 +2119,8 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(debug_assertions)]
+        crate::shot::finish();
         // Closed into the notification area: everything goes on.
         #[cfg(target_os = "linux")]
         if self.away() {
@@ -2084,7 +2213,7 @@ impl App {
         if crate::session::ending() && !self.quitting {
             self.quitting = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            ctx.request_repaint();
+            crate::repaint(ctx);
         }
         self.tray_logic(ctx);
         self.exit_logic(ctx);
@@ -2127,6 +2256,21 @@ impl App {
         }
         self.mcp_logic();
         self.trace_logic();
+        // The game in front, asked once a refresh for everyone who acts on
+        // it.
+        if self.snapshot.seq != self.front_seq {
+            self.front_seq = self.snapshot.seq;
+            let was = self.front_game.is_some();
+            self.front_game =
+                crate::gamemode::GameMode::game_in_front(&self.snapshot, &self.settings.rules);
+            // Anabolic stands back for it: see `hardening::give_way`.
+            if self.front_game.is_some() != was {
+                self.collector
+                    .send(Command::GiveWay(self.front_game.is_some()));
+            }
+        }
+        #[cfg(windows)]
+        self.session_logic(ctx);
         self.stutters.observe(&self.snapshot);
         self.growth.observe(&self.snapshot);
         // A recording goes on with the window closed.
@@ -2142,9 +2286,7 @@ impl App {
         let playing = if self.settings.game.enabled {
             self.game_mode.game.is_some()
         } else {
-            s.enabled
-                && s.only_playing
-                && crate::gamemode::GameMode::in_front(&self.snapshot, &self.settings.rules)
+            s.enabled && s.only_playing && self.front_game.is_some()
         };
         self.standby.step(s, &self.snapshot, playing);
         // `--tray` on Wayland: a window cannot start hidden there, so the
@@ -2177,6 +2319,54 @@ fn mark(ctx: &egui::Context) -> egui::TextureHandle {
 #[cfg(test)]
 mod tests {
     use super::next_step;
+
+    #[cfg(windows)]
+    #[test]
+    fn explorers_menu_is_cared_for_at_a_start() {
+        use super::menu_care;
+        let own = r"C:\Program Files\Anabolic\anabolic.exe";
+        // Off and not there: left so.
+        assert_eq!(menu_care(false, None, own), (false, false));
+        // On and running this program, however its path is written:
+        // nothing to do.
+        assert_eq!(menu_care(true, Some(own), own), (true, false));
+        assert_eq!(
+            menu_care(true, Some(&own.to_uppercase()), own),
+            (true, false)
+        );
+        // On, and Anabolic moved or the menu is gone: put there again.
+        assert_eq!(
+            menu_care(true, Some(r"D:\Old\anabolic.exe"), own),
+            (true, true)
+        );
+        assert_eq!(menu_care(true, None, own), (true, true));
+        // There although the settings say off (they were lost, or another
+        // copy put it there): it is on, and runs this Anabolic rather than
+        // one that may be gone.
+        assert_eq!(
+            menu_care(false, Some(r"D:\Gone\anabolic.exe"), own),
+            (true, true)
+        );
+        assert_eq!(menu_care(false, Some(own), own), (true, false));
+    }
+
+    #[test]
+    fn a_search_leaves_alone_what_is_listed_under_skip() {
+        use super::{find_request, skip_names};
+        assert_eq!(skip_names(" game.exe ,, avp.exe,"), ["game.exe", "avp.exe"]);
+        assert!(skip_names("  ").is_empty());
+        let anabolic_core::handles::InspectRequest::FindHandles {
+            query,
+            exclude,
+            never,
+        } = find_request("x".into(), "game.exe")
+        else {
+            panic!("not a search");
+        };
+        assert_eq!(query, "x");
+        assert_eq!(exclude, ["game.exe"]);
+        assert!(never.iter().any(|part| part == "easyanticheat"));
+    }
 
     #[test]
     fn failures_say_what_to_do() {

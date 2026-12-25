@@ -300,7 +300,7 @@ impl SpacePage {
             .spawn(move || {
                 let result = space::scan(&at, &p).map(|t| prepare(t, keep));
                 let _ = tx.send(result);
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         if let Err(e) = spawned {
             self.error = Some(format!("The scan could not start: {e}"));
@@ -331,7 +331,7 @@ impl SpacePage {
                 .name("space-drives".into())
                 .spawn(move || {
                     let _ = tx.send(space::targets());
-                    ctx.request_repaint();
+                    crate::repaint(&ctx);
                 });
             self.targets_rx = Some(rx);
         }

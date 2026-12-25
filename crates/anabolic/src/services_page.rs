@@ -546,7 +546,7 @@ pub fn show(
             rows.len(),
             list.services.len(),
         ) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.add_space(6.0);
         for (choice, label) in [

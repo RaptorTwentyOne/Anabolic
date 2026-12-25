@@ -658,7 +658,7 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "program",
         usage: "NAME [--days N]",
-        about: "One program over the last days: its processor time, memory and bytes moved",
+        about: "One program over the last days: its processor time, memory, GPU memory and bytes moved",
         details: "  NAME      its file name: chrome.exe
   --days N  how many recorded days (default 7)",
         group: Group::Look,
@@ -675,6 +675,7 @@ const COMMANDS: &[Command] = &[
                         "date",
                         "cpu_core_seconds=CPU s",
                         "private_max_bytes=Memory at most",
+                        "gpu_memory_max_bytes=GPU memory at most",
                         "disk_and_io_bytes=Disk and I/O",
                         "network_bytes=Network",
                         "minutes_recorded=Minutes",
@@ -791,6 +792,35 @@ const COMMANDS: &[Command] = &[
         },
     },
     Command {
+        name: "vms",
+        usage: "[--all] [--processes] [--limit N] [--space]",
+        about: "Virtual machines: whose vmmem is, WSL's distributions, Docker's containers",
+        details: "  --all        also Hyper-V's virtual machines that are off\n  --processes  also the processes in WSL's running distributions, most memory first\n  --limit N    how many of them (default 30)\n  --space      also what Docker keeps on its disk and how much of it nothing uses\n               (as docker system df counts; the engine takes some seconds)\n\nWindows shows a virtual machine as a process called vmmem and does not say whose it is;\none of Hyper-V's shows no memory there at all. This names each with what it holds; WSL's\ndistributions with what keeps each running and the file that is its disk; what Linux says\nof its memory; and Docker's containers with memory, processor share, network, disk and\nports. Nothing is run in a machine, a distribution or a container. Hyper-V's names need an\nelevated terminal.",
+        group: Group::Look,
+        plan: |a| {
+            let mut args = Map::new();
+            for (flag, key) in [
+                ("--all", "all"),
+                ("--processes", "processes"),
+                ("--space", "space"),
+            ] {
+                if a.flag(flag) {
+                    args.insert(key.into(), Value::Bool(true));
+                }
+            }
+            a.number("--limit", "limit", &mut args)?;
+            Ok(tool("get_virtual_machines", args, View::Auto))
+        },
+    },
+    Command {
+        name: "awake",
+        usage: "",
+        about: "What keeps this PC awake, what may wake it and what woke it",
+        details: "Who asks Windows to stay awake or to keep the screen on, each with its reason (what\n`powercfg /requests` prints), the programs with sound running on a sound device that holds\nit, what the power plan does without input, the timers set to wake it, the devices allowed\nto, and the last wakes with what caused each. Nothing is changed. Who asks and the wake\ntimers need an elevated terminal.",
+        group: Group::Look,
+        plan: |_| Ok(tool("get_sleep", Map::new(), View::Auto)),
+    },
+    Command {
         name: "timer",
         usage: "",
         about: "The system timer's resolution, and who asked for a finer one",
@@ -852,8 +882,8 @@ const COMMANDS: &[Command] = &[
     Command {
         name: "crashes",
         usage: "[--program NAME] [--limit N] [--serious]",
-        about: "What crashed, hung or was reset, and why",
-        details: "  --program NAME  only this program's (part of its name)\n  --limit N       how many, newest first (default 30)\n  --serious       only what went away: no stalls or leak warnings",
+        about: "What crashed, hung or was reset, hardware errors, and why",
+        details: "  --program NAME  only this program's (part of its name)\n  --limit N       how many, newest first (default 30)\n  --serious       only what went away: no stalls or leak warnings\n\nOn Windows the list has the hardware's error records too: the processor's, memory's and\nPCI Express links', a disk's bad blocks and resets, file systems found corrupt. Use\n--json to see which part each was and whether it is this PC's own.",
         group: Group::Look,
         plan: |a| {
             let mut args = Map::new();
@@ -867,7 +897,7 @@ const COMMANDS: &[Command] = &[
                 args,
                 View::Table {
                     list: "crashes",
-                    columns: &["when", "program", "what", "cause", "module"],
+                    columns: &["when", "program", "what", "cause", "times=Times", "module"],
                 },
             ))
         },
@@ -896,6 +926,77 @@ const COMMANDS: &[Command] = &[
                     ],
                 },
             ))
+        },
+    },
+    Command {
+        name: "session",
+        usage: "[PID | NAME] [--seconds N]",
+        about: "Record a game session: its frames, and what each stutter was spent on",
+        details: "  PID | NAME   the program to record (default: the one in front that draws)\n  \
+                  --seconds N  how long (5 to 3600, default 30)\n\nWindows only. From an \
+                  elevated terminal the processors are sampled too, and each stutter says what \
+                  ran meanwhile; nothing is opened. The session is kept: `sessions` lists them.",
+        group: Group::Look,
+        plan: |a| {
+            let mut args = Map::new();
+            match a.words.first() {
+                Some(word) => match word.parse::<u32>() {
+                    Ok(pid) => args.insert("pid".into(), json!(pid)),
+                    Err(_) => args.insert("name".into(), json!(word)),
+                },
+                None => None,
+            };
+            a.number("--seconds", "seconds", &mut args)?;
+            Ok(tool("record_session", args, View::Text { key: "report" }))
+        },
+    },
+    Command {
+        name: "sessions",
+        usage: "[ID] [--program NAME] [--limit N]",
+        about: "The game sessions kept, or one of them in full",
+        details: "  ID              one session's report (the id from the list)\n  --program \
+                  NAME  only this program's\n  --limit N       how many (default 20)",
+        group: Group::Look,
+        plan: |a| {
+            let mut args = Map::new();
+            if !a.words.is_empty() {
+                a.word(0, "id", &mut args);
+                return Ok(tool("get_sessions", args, View::Text { key: "report" }));
+            }
+            a.text("--program", "program", &mut args);
+            a.number("--limit", "limit", &mut args)?;
+            Ok(tool(
+                "get_sessions",
+                args,
+                View::Table {
+                    list: "sessions",
+                    columns: &[
+                        "id",
+                        "began",
+                        "played_seconds=Played s",
+                        "fps",
+                        "low_1_percent_fps=1 % low",
+                        "stutters",
+                        "most_stutters=Most stutters",
+                    ],
+                },
+            ))
+        },
+    },
+    Command {
+        name: "stutters",
+        usage: "[--seconds N]",
+        about: "Frame rates, stutters, driver timing and sound dropouts as they happen",
+        details: "  --seconds N  how long to watch first (default 5, at most 60)\n\nThe programs \
+                  drawing frames with their pace, the latest stutters, the drivers that held a \
+                  processor longest, and the sound that dropped out as Windows' audio engine saw \
+                  it. Needs an elevated terminal; nothing is opened. A sound dropout is known \
+                  about three seconds after it ends: watch longer to catch one.",
+        group: Group::Look,
+        plan: |a| {
+            let mut args = Map::new();
+            a.number("--seconds", "watch_seconds", &mut args)?;
+            Ok(tool("get_stutters", args, View::Auto))
         },
     },
     Command {
@@ -1042,6 +1143,8 @@ const FLAGS: &[&str] = &[
     "--look",
     "--route",
     "--usb",
+    "--processes",
+    "--space",
     "--help",
 ];
 
@@ -1397,6 +1500,25 @@ mod tests {
         assert!(args(&["--sort"]).is_err());
         assert!(args(&["--nope"]).is_err());
         assert!(args(&["--json=yes"]).is_err());
+    }
+
+    /// An option a command's usage names and the reading of the line does
+    /// not know ends that command with "there is no option".
+    #[test]
+    fn every_option_a_usage_names_is_known() {
+        for command in COMMANDS {
+            for word in command
+                .usage
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .filter(|word| word.starts_with("--"))
+            {
+                assert!(
+                    FLAGS.contains(&word) || VALUED.contains(&word),
+                    "{} names {word}",
+                    command.name
+                );
+            }
+        }
     }
 
     #[test]

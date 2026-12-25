@@ -577,12 +577,18 @@ pub struct Settings {
     /// "Who is using this?" and "What fills this folder?" in Explorer's
     /// right-click menu (Windows).
     pub explorer_menu: bool,
+    /// The programs a search for handles leaves alone (Skip in the Find
+    /// window), by name and with commas between: kept, so that a search
+    /// Explorer's menu starts leaves them alone as well.
+    pub find_skip: String,
     /// The keys that bring Anabolic to the front from any program.
     pub hotkey: Hotkey,
     pub mcp: McpSettings,
     /// Frame times and driver timing are traced with the Stutters page
     /// closed too, so the stutters of a game played meanwhile are caught.
     pub watch_stutters: bool,
+    /// A game in front is recorded as a session by itself (Windows).
+    pub record_sessions: bool,
     /// Memory dumps of lsass.exe, which holds the sign-in secrets, may be
     /// written (from the process menu only, never by MCP clients). Off: an
     /// antivirus takes reading it for credential theft.
@@ -604,6 +610,8 @@ pub struct Settings {
     pub runaway_at: u32,
     /// Programs never warned about for that, by lowercase name.
     pub runaway_ignored: Vec<String>,
+    /// Say when a graphics card's own memory is full (see `vram_alert`).
+    pub vram_alert: bool,
     /// Ports to keep an eye on (Network > Development ports, the Overview,
     /// Settings): free, or who holds them.
     pub watched_ports: Vec<PortWatch>,
@@ -654,9 +662,11 @@ impl Default for Settings {
             rules: Vec::new(),
             close_to_tray: false,
             explorer_menu: false,
+            find_skip: String::new(),
             hotkey: Hotkey::default(),
             mcp: McpSettings::default(),
             watch_stutters: false,
+            record_sessions: false,
             dump_sign_in_secrets: false,
             game: Default::default(),
             standby: Default::default(),
@@ -666,6 +676,7 @@ impl Default for Settings {
             last_version: None,
             runaway_at: crate::runaway::DEFAULT_AT,
             runaway_ignored: Vec::new(),
+            vram_alert: true,
             watched_ports: Vec::new(),
             tray_cpu: true,
             run_history: Vec::new(),

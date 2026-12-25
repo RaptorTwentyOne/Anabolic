@@ -26,6 +26,8 @@ impl FrameTracer {
         )
     }
 
+    pub fn record(&self, _pid: Option<u32>) {}
+
     pub fn take(&mut self, _name_of: impl Fn(u32) -> Option<Arc<str>>) -> FrameStats {
         FrameStats::default()
     }

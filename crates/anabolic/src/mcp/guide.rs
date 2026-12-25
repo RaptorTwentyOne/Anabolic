@@ -102,7 +102,7 @@ type PromptDef = (
     &'static [(&'static str, &'static str, bool)],
 );
 
-const PROMPTS: [PromptDef; 6] = [
+const PROMPTS: [PromptDef; 7] = [
     (
         "diagnose_slowness",
         "Why is the PC slow?",
@@ -142,11 +142,21 @@ const PROMPTS: [PromptDef; 6] = [
         "Reviews the startup programs and suggests which to turn off.",
         &[],
     ),
+    (
+        SLEEP,
+        "Why does the PC not sleep?",
+        "Who keeps the PC or its screen awake, and what wakes it by itself.",
+        &[],
+    ),
 ];
+
+/// The prompt that is asked of Windows only: its tool reads nothing elsewhere.
+const SLEEP: &str = "will_not_sleep";
 
 pub fn prompts() -> Vec<Prompt> {
     PROMPTS
         .iter()
+        .filter(|(name, ..)| cfg!(windows) || *name != SLEEP)
         .map(|(name, title, description, arguments)| {
             let arguments: Vec<PromptArgument> = arguments
                 .iter()
@@ -182,7 +192,9 @@ pub fn prompt(name: &str, arguments: &Map<String, Value>) -> Option<GetPromptRes
             why: start with get_system_overview and look at what it lists under attention. Then \
             follow the resource that is short: get_cpu (with trace_seconds 5 to see who runs on \
             each core), get_memory, get_disks (trace_seconds 5 shows the files), get_gpus. A CPU \
-            or GPU near its critical temperature (get_sensors) slows itself down. Name the \
+            or GPU near its critical temperature (get_sensors) slows itself down. Where vmmem \
+            or vmmemWSL is what takes it, get_virtual_machines says whose that is and, with \
+            processes=true, which process in Linux or which Docker container it is. Name the \
             processes responsible with get_process. Tell me what you found and what I could \
             do; do not change anything before I agree."
             .to_string(),
@@ -199,15 +211,28 @@ pub fn prompt(name: &str, arguments: &Map<String, Value>) -> Option<GetPromptRes
             }
         ),
         "game_stutters" => format!(
-            "{} stutters. Use get_stutters (watch_seconds 15 while I play) for frame times, 1 % \
-             lows and the stutters with what happened at the time, and the drivers with the \
-             longest DPC/ISR times. Check get_system_overview and get_cpu (trace_seconds 5) for \
-             what else runs, and get_sensors for a CPU or GPU running hot. Do not open the game's process (no inspection tools on it): \
+            "{} stutters. {}Use get_stutters (watch_seconds 15 while I play) for frame times, 1 % \
+             lows and the stutters with what happened at the time, the sound that dropped out, \
+             and the drivers with the longest DPC/ISR times. Check get_system_overview and get_cpu (trace_seconds 5) for \
+             what else runs, get_gpus for a graphics card whose memory is full (it names the \
+             program kept out of it and who holds the rest), and get_sensors for a CPU or GPU \
+             running hot. Do not open the game's process (no inspection tools on it): \
              anti-cheat software can take that badly. Tell me the likely cause.",
             if arg("game").is_empty() {
                 "My game".to_string()
             } else {
                 arg("game")
+            },
+            // What each stutter was spent on is the answer where it is
+            // known: Windows only.
+            if cfg!(windows) {
+                "Start with record_session (seconds 60 while I play; it opens no process): it \
+                 says what each stutter was spent on (the game's own work and on which thread, \
+                 a driver, another program on its processors, video memory, or waiting) and \
+                 whether they come at equal intervals; get_sessions has the sessions kept \
+                 before, to set this one against. "
+            } else {
+                ""
             }
         ),
         "what_happened_at" => {
@@ -242,6 +267,14 @@ pub fn prompt(name: &str, arguments: &Map<String, Value>) -> Option<GetPromptRes
              agree (set_startup_item does it).",
             system = crate::platform::SYSTEM
         ),
+        "will_not_sleep" => "My PC does not go to sleep, its screen never turns off, or it \
+            is on again by itself. Read get_sleep: who asks Windows to stay awake or to keep \
+            the screen on and the reason each gives, whether the power plan lets it sleep by \
+            itself at all, which timers and devices may wake it, and what woke it the last \
+            times. Name the program, service or driver responsible and say what I could do \
+            about it (close it, change the plan's setting, take a device's leave to wake the \
+            PC away). Change nothing before I agree."
+            .to_string(),
         _ => return None,
     };
     Some(GetPromptResult::new(vec![PromptMessage::new_text(
@@ -275,6 +308,9 @@ mod tests {
             let result = prompt(&p.name, &arguments).expect(&p.name);
             assert_eq!(result.messages.len(), 1);
         }
+        // Asked where its tool reads something, and written wherever it is asked for.
+        assert_eq!(prompts().iter().any(|p| p.name == SLEEP), cfg!(windows));
+        assert!(prompt(SLEEP, &arguments).is_some());
         assert!(prompt("nothing", &arguments).is_none());
     }
 }

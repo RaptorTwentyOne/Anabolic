@@ -44,6 +44,25 @@ pub struct Traced {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
+pub struct VmArgs {
+    /// Also Hyper-V's virtual machines that are off or saved (default: only
+    /// those that are on).
+    pub all: Option<bool>,
+    /// Also the processes in WSL's running distributions, the one with
+    /// most in memory first (default false): name, where it runs (the
+    /// distribution, or the Docker container), memory, processor share and
+    /// command line.
+    pub processes: Option<bool>,
+    /// How many of those processes to list (default 30, at most 500).
+    pub limit: Option<u32>,
+    /// Also what Docker keeps on its disk and how much of it nothing uses:
+    /// images, build cache, volumes, containers, as `docker system df`
+    /// counts them (default false). The engine takes some seconds over it.
+    pub space: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+#[serde(default)]
 pub struct Watch {
     /// Seconds to watch before answering (0 to 60, default 5): frame times
     /// need some frames, driver timing some interrupts.
@@ -110,6 +129,418 @@ fn memory_json(snap: &Snapshot) -> Value {
 }
 
 /// A drive's health as it reports it; missing figures are left out.
+/// A virtual machine: what it is called, its state, and what it holds.
+fn machine_json(vm: &anabolic_core::vms::Vm, snap: &Snapshot) -> Value {
+    let mut row = json!({
+        "name": vm.name,
+        "kind": vm.kind.label(),
+        "state": vm.state,
+    });
+    if let Some(bytes) = anabolic_core::vms::holds(vm, &snap.processes) {
+        row["memory_bytes"] = json!(bytes);
+    }
+    // Of one whose memory is a process's: what the commit limit counts,
+    // in memory or not.
+    if let Some(bytes) = anabolic_core::vms::committed(vm, &snap.processes) {
+        row["set_aside_bytes"] = json!(bytes);
+    }
+    // Its vmmem: the machine's processor time is counted there, and it
+    // is as old as the machine has run.
+    let now = anabolic_core::sysinfo::now_filetime();
+    if let Some(up) = anabolic_core::vms::up(vm, &snap.processes, now) {
+        row["up"] = json!(fmt::days(up));
+    }
+    if let Some(p) = anabolic_core::vms::memory_process(vm, &snap.processes) {
+        row["cpu_percent"] = json!(pct(p.cpu));
+        row["vmmem_pid"] = json!(p.pid);
+    }
+    // Not told of WSL's where Anabolic is not elevated.
+    if !vm.id.is_empty() {
+        row["id"] = json!(vm.id);
+    }
+    row
+}
+
+/// A share of processors in percent, to two places: with many processors
+/// a process's share is small.
+fn share(percent: f32) -> f64 {
+    (f64::from(percent) * 100.0).round() / 100.0
+}
+
+/// A distribution of WSL: what it is, what keeps it running, and its disk.
+fn distribution_json(d: &anabolic_core::vms::Distribution) -> Value {
+    // In the order a table of them reads best: it shows the first few.
+    let mut row = json!({
+        "name": d.name,
+        "running": d.running,
+    });
+    if let Some(os) = &d.os {
+        row["system"] = json!(os);
+    }
+    // The programs started from Windows in it: WSL keeps it running while
+    // one of them does.
+    if !d.kept_by.is_empty() {
+        row["kept_running_by"] = json!(d.kept_by.join(", "));
+    } else if d.in_use == Some(true) {
+        row["kept_running_by"] = json!("a program started from Windows");
+    } else if d.in_use == Some(false) {
+        row["kept_running_by"] = json!("nothing started from Windows");
+    }
+    if let Some(n) = d.processes {
+        row["processes"] = json!(n);
+    }
+    if let Some(disk) = &d.disk {
+        row["disk_file_takes_bytes"] = json!(disk.size);
+    }
+    if let Some(used) = d.used {
+        row["linux_uses_bytes"] = json!(used);
+    }
+    // A disk's file only grows: what Linux frees in it stays the file's
+    // until it is compacted.
+    if let Some(slack) = d.slack().filter(|slack| *slack > 0) {
+        row["unused_in_disk_file_bytes"] = json!(slack);
+    }
+    if let Some(disk) = &d.disk {
+        row["disk_file"] = json!(disk.path);
+    }
+    row["default"] = json!(d.default);
+    row["wsl_version"] = json!(d.version);
+    if d.seldom {
+        row["note"] = json!(
+            "Nothing started from Windows runs in it, so WSL stops it within seconds unless \
+             its files are open. Reading them counts as that: it is read once and then left \
+             alone for a minute and a half, and what is told here is from that reading."
+        );
+    }
+    row
+}
+
+/// A process in Linux, with the name of its container where Docker has it.
+fn linux_process_json(
+    p: &anabolic_core::vms::LinuxProcess,
+    docker: Option<&anabolic_core::vms::Docker>,
+) -> Value {
+    let mut row = json!({
+        "name": p.name,
+        "pid": p.pid,
+        "memory_bytes": p.memory,
+    });
+    if let Some(cpu) = p.cpu {
+        row["cpu_percent"] = json!(share(cpu));
+    }
+    row["threads"] = json!(p.threads);
+    row["distribution"] = json!(p.distribution);
+    if let Some(id) = &p.container {
+        row["container"] = match docker.and_then(|d| d.by_id(id)) {
+            Some(container) => json!(container.name),
+            None => json!(id.chars().take(12).collect::<String>()),
+        };
+    }
+    if let Some(command) = &p.command {
+        row["command_line"] = json!(command);
+    }
+    row
+}
+
+fn wsl_json(
+    wsl: &anabolic_core::vms::Wsl,
+    snap: &Snapshot,
+    docker: Option<&anabolic_core::vms::Docker>,
+    limit: usize,
+) -> Value {
+    let mut out = match wsl.memory_limit {
+        Some(limit) => json!({
+            "memory_limit_bytes": limit,
+            "memory_limit_from": ".wslconfig",
+        }),
+        None => json!({
+            "memory_limit_bytes": snap.system.memory.total / 2,
+            "memory_limit_from": "WSL's default: half of this PC's memory",
+        }),
+    };
+    if let Some(reclaim) = &wsl.reclaim {
+        out["gives_memory_back"] = json!(reclaim);
+    }
+    // What Linux says of the machine's memory: what is only cached files
+    // comes back when WSL is asked for it.
+    if let Some(linux) = wsl.linux {
+        out["linux_programs_use_bytes"] = json!(linux.used);
+        out["linux_keeps_files_cached_bytes"] = json!(linux.cache);
+        out["linux_free_bytes"] = json!(linux.free);
+        out["linux_sees_bytes"] = json!(linux.total);
+        if linux.swap > 0 {
+            out["linux_swap_bytes"] = json!(linux.swap);
+            out["linux_swap_used_bytes"] = json!(linux.swap_used);
+        }
+    }
+    if let Some(version) = &wsl.version {
+        out["wsl"] = json!(version);
+    }
+    if let Some(machine) = &wsl.machine {
+        if let Some(kernel) = &machine.kernel {
+            out["kernel"] = json!(kernel);
+        }
+        if machine.processors > 0 {
+            out["processors"] = json!(machine.processors);
+        }
+        // How many programs ran or waited to run: as many as there are
+        // processors is all of them busy.
+        if let Some(load) = machine.load {
+            out["load_over_1_5_15_minutes"] = json!(load.map(share));
+        }
+        // The share of the last ten seconds in which programs waited.
+        if let Some(short) = machine.memory_pressure {
+            out["programs_waited_for_memory_percent"] = json!(share(short.now));
+        }
+        if let Some(short) = machine.disk_pressure {
+            out["programs_waited_for_disk_percent"] = json!(share(short.now));
+        }
+    }
+    if !wsl.settings.is_empty() {
+        out["wslconfig"] = Value::Object(
+            wsl.settings
+                .iter()
+                .map(|(key, value)| (key.clone(), json!(value)))
+                .collect(),
+        );
+    }
+    out["distributions"] = json!(
+        wsl.distributions
+            .iter()
+            .map(distribution_json)
+            .collect::<Vec<_>>()
+    );
+    if let Some(processes) = &wsl.processes {
+        let not_listed = processes.len().saturating_sub(limit) + wsl.processes_more;
+        out["linux_processes"] = json!(
+            processes
+                .iter()
+                .take(limit)
+                .map(|p| linux_process_json(p, docker))
+                .collect::<Vec<_>>()
+        );
+        if not_listed > 0 {
+            out["linux_processes_not_listed"] = json!(not_listed);
+        }
+    }
+    out
+}
+
+/// One kind of what Docker keeps on its disk.
+fn stored_json(stored: &anabolic_core::vms::Stored) -> Value {
+    json!({
+        "count": stored.count,
+        "in_use": stored.in_use,
+        "size_bytes": stored.size,
+        "used_by_nothing_bytes": stored.unused,
+    })
+}
+
+/// A container of Docker's with what it uses.
+fn container_json(c: &anabolic_core::vms::Container) -> Value {
+    // In the order a table of them reads best: it shows the first few.
+    let mut row = json!({ "name": c.name });
+    if let Some(cpu) = c.cpu {
+        row["cpu_percent"] = json!(share(cpu));
+    }
+    if let Some(bytes) = c.memory {
+        row["memory_bytes"] = json!(bytes);
+    }
+    if let Some(limit) = c.memory_limit {
+        row["memory_limit_bytes"] = json!(limit);
+    }
+    if let Some(rates) = &c.rates {
+        row["net_receive_bps"] = json!(rates.received.round());
+        row["net_send_bps"] = json!(rates.sent.round());
+        row["disk_read_bps"] = json!(rates.read.round());
+        row["disk_write_bps"] = json!(rates.written.round());
+    }
+    row["status"] = json!(c.status);
+    // The ports of this PC that lead into it.
+    if !c.ports.is_empty() {
+        row["ports"] = json!(c.ports.join(", "));
+    }
+    row["image"] = json!(c.image);
+    if let Some(tasks) = c.tasks {
+        row["threads"] = json!(tasks);
+    }
+    if let Some(project) = &c.project {
+        row["compose_project"] = json!(project);
+    }
+    if let Some(service) = &c.service {
+        row["compose_service"] = json!(service);
+    }
+    row
+}
+
+fn docker_json(docker: &anabolic_core::vms::Docker, vms: &anabolic_core::vms::Vms) -> Value {
+    use anabolic_core::vms::Place;
+    let mut out = json!({ "engine": docker.engine });
+    if let Some(platform) = &docker.platform {
+        out["platform"] = json!(platform);
+    }
+    match &docker.place {
+        Place::Wsl => out["containers_run_in"] = json!("WSL 2's virtual machine"),
+        Place::Machine(id) => {
+            if let Some(vm) = vms.by_id(id) {
+                out["containers_run_in"] = json!(format!("the virtual machine {}", vm.name));
+            }
+        }
+        Place::Unknown => {}
+    }
+    out["memory_bytes"] = json!(docker.memory());
+    if docker.more > 0 {
+        out["containers_not_listed"] = json!(docker.more);
+    }
+    out["containers"] = json!(
+        docker
+            .containers
+            .iter()
+            .map(container_json)
+            .collect::<Vec<_>>()
+    );
+    if !docker.stopped.is_empty() {
+        out["containers_not_running"] = json!(
+            docker
+                .stopped
+                .iter()
+                .map(|c| json!({ "name": c.name, "status": c.status, "image": c.image }))
+                .collect::<Vec<_>>()
+        );
+    }
+    if docker.stopped_more > 0 {
+        out["containers_not_running_not_listed"] = json!(docker.stopped_more);
+    }
+    // The file on a Windows drive all of it is kept in. It only grows.
+    if let Some(disk) = &docker.disk {
+        out["disk_file"] = json!(disk.path);
+        out["disk_file_takes_bytes"] = json!(disk.size);
+    }
+    if let Some(space) = &docker.space {
+        out["keeps_on_disk"] = json!({
+            "size_bytes": space.size(),
+            "used_by_nothing_bytes": space.unused(),
+            "images": stored_json(&space.images),
+            "build_cache": stored_json(&space.build_cache),
+            "volumes": stored_json(&space.volumes),
+            "containers": stored_json(&space.containers),
+        });
+    }
+    out
+}
+
+/// How many machines are on and what they hold together, as far as that
+/// is told (`told` of them say).
+fn machines_summary(on: usize, told: usize, held: u64) -> String {
+    let held = fmt::bytes(held);
+    match (on, told) {
+        (0, _) => "No virtual machine is on".to_string(),
+        (1, 1) => format!("1 virtual machine is on, holding {held}"),
+        (1, _) => "1 virtual machine is on; what it holds is not told".to_string(),
+        (n, t) if t == n => format!("{n} virtual machines are on, holding {held} together"),
+        (n, 0) => format!("{n} virtual machines are on; what they hold is not told"),
+        (n, t) => format!(
+            "{n} virtual machines are on; {t} of them hold {held} together, and what the \
+             rest hold is not told"
+        ),
+    }
+}
+
+/// The most processes of Linux listed when none is asked for, and at all.
+const LINUX_PROCESSES: usize = 30;
+const LINUX_PROCESSES_MOST: usize = 500;
+
+/// Whether a second reading would tell more: what is a rate (a
+/// container's processor share, what it sends and writes, a Linux
+/// process's share) takes two.
+fn rates_missing(vms: &anabolic_core::vms::Vms) -> bool {
+    let containers = vms
+        .docker
+        .as_ref()
+        .is_some_and(|d| d.containers.iter().any(|c| c.rates.is_none()));
+    let processes = vms
+        .wsl
+        .as_ref()
+        .and_then(|wsl| wsl.processes.as_ref())
+        .is_some_and(|all| !all.is_empty() && all.iter().all(|p| p.cpu.is_none()));
+    containers || processes
+}
+
+/// The virtual machines and what is in them; `all`: also those that are
+/// off. `limit`: the most processes of Linux listed.
+fn vms_json(vms: &anabolic_core::vms::Vms, snap: &Snapshot, all: bool, limit: usize) -> Value {
+    let on: Vec<&anabolic_core::vms::Vm> = vms.machines.iter().filter(|m| m.on).collect();
+    let held: Vec<u64> = on
+        .iter()
+        .filter_map(|m| anabolic_core::vms::holds(m, &snap.processes))
+        .collect();
+    let mut out = json!({
+        "summary": machines_summary(on.len(), held.len(), held.iter().sum()),
+    });
+    let off = vms.machines.len() - on.len();
+    if !all && off > 0 {
+        out["off_and_not_listed"] = json!(off);
+    }
+    if !vms.notes.is_empty() {
+        out["notes"] = json!(vms.notes);
+    }
+    out["virtual_machines"] = json!(
+        vms.machines
+            .iter()
+            .filter(|m| all || m.on)
+            .map(|m| machine_json(m, snap))
+            .collect::<Vec<_>>()
+    );
+    if let Some(wsl) = &vms.wsl {
+        out["wsl"] = wsl_json(wsl, snap, vms.docker.as_ref(), limit);
+    }
+    if let Some(docker) = &vms.docker {
+        out["docker"] = docker_json(docker, vms);
+    }
+    out
+}
+
+/// For a process of a virtual machine (vmmem, vmwp.exe): which machine,
+/// and what is in it. None for every other process.
+pub(super) async fn virtual_machine_of(
+    p: &anabolic_core::ProcessInfo,
+    snap: &Snapshot,
+) -> Option<Value> {
+    use anabolic_core::vms::{Role, VmKind, Which};
+    let (which, role) = anabolic_core::vms::of_process(p)?;
+    let wsl_on = anabolic_core::vms::wsl_runs(&snap.processes);
+    let vms = blocking(move || anabolic_core::vms::read(wsl_on)).await;
+    let this = match role {
+        Role::Memory => "the machine's memory and processor time, shown as a process",
+        Role::Worker => "the worker that runs the machine",
+    };
+    let Some(vm) = vms.find(&which) else {
+        let mut out = json!({ "this_process_is": this });
+        match &which {
+            Which::Id(id) => out["id"] = json!(id),
+            Which::Name { .. } => {
+                out["which_machine"] =
+                    json!("told to an administrator only: Anabolic does not run as one");
+            }
+        }
+        if !vms.notes.is_empty() {
+            out["notes"] = json!(vms.notes);
+        }
+        return Some(out);
+    };
+    let mut out = machine_json(vm, snap);
+    out["this_process_is"] = json!(this);
+    if vm.kind == VmKind::Wsl
+        && let Some(wsl) = &vms.wsl
+    {
+        out["wsl"] = wsl_json(wsl, snap, vms.docker.as_ref(), LINUX_PROCESSES);
+    }
+    if let Some(docker) = vms.docker_in(vm) {
+        out["docker"] = docker_json(docker, &vms);
+    }
+    Some(out)
+}
+
 fn health_json(h: &anabolic_core::health::Health) -> Value {
     use anabolic_core::health::Verdict;
     let mut v = json!({
@@ -434,6 +865,193 @@ processors its interrupts are held to. Use it with get_stutters when a driver's 
 the processors, or to check a device after its interrupt mode was changed in Anabolic (the \
 Devices view's Interrupts; this tool only reads). Windows only.";
 
+const VMS: &str = "The virtual machines of this PC and what is in them. Windows shows a virtual \
+machine as a process called vmmem (vmmemWSL for the one WSL 2 runs Linux in) and does not say \
+whose it is; one of Hyper-V's shows no memory there at all, so what it holds is in no process. \
+This names each: Hyper-V's by its name in Hyper-V Manager, with its state, the memory it holds \
+now and how long it has run; one whose memory is a process's (WSL's) also with what Windows has \
+set aside for it (set_aside_bytes), which is what the commit limit counts: Windows takes out of \
+memory what such a machine has not touched for long, so this can be many times what it has in \
+memory; WSL's with the most memory it may take and what else .wslconfig \
+sets, how it gives memory back, and what Linux itself says: how much its programs use and how \
+much is only files kept cached (linux_keeps_files_cached_bytes), which Windows gets back when \
+WSL drops it (`wsl --shutdown` ends the machine; autoMemoryReclaim in .wslconfig has WSL do it \
+when idle), its swap, load and kernel, and whether its programs wait for memory or disk. Each \
+distribution with what it is, whether it runs and what keeps it running (kept_running_by: the \
+programs started from Windows in it, a terminal's shell, an editor's server, Docker's own; WSL \
+stops a distribution a few seconds after the last of them ends), and the file on a Windows \
+drive that is its disk with what Linux uses in it: such a file only grows, so it can be far \
+larger than its content (unused_in_disk_file_bytes) until it is compacted with WSL shut down. \
+Docker's containers, largest first, each with image, status, ports, memory and its \
+limit, and from the second reading on (this tool takes one itself, a second later, when it has \
+to) the share of all the machine's processors it uses (`docker stats` counts one processor as \
+100 %) and what it sends, receives, reads and writes; those not running; and the file Docker \
+keeps everything in. With space=true, what Docker keeps there as `docker system df` counts it, \
+and how much of each kind nothing uses: `docker image prune -a`, `docker builder prune`, \
+`docker volume prune -a` (this one deletes data for good) and `docker container prune` remove \
+that; this tool runs none of them. With processes=true, the processes in the running \
+distributions as Linux tells them, each with the container it belongs to. Use it when vmmem or \
+vmmemWSL takes memory or processor time, when more memory is in use than the processes account \
+for, when a drive fills up and ext4.vhdx or Docker's disk file is large, or to see what runs \
+in WSL and Docker without opening a shell there. It only reads, from outside: nothing is run in \
+a virtual machine, a distribution or a container, and a distribution that does not run is not \
+started. Hyper-V's names need Anabolic running as administrator, or an account that may manage \
+Hyper-V; the rest is told to any account. Windows only.";
+
+const SLEEP: &str = "What keeps this PC awake and what may wake it, in one answer. Who asks \
+Windows now to stay awake or to keep the screen on (programs, services, drivers), each with its \
+reason in its own words, as `powercfg /requests` prints them (one that asks for both is in \
+both lists); for a sound device's driver, the \
+programs that have sound running on it; what the power plan does without input (screen off, \
+sleep, hibernate) and how this PC sleeps (the old way, S3, or modern standby); the timers set to \
+wake it and the devices allowed to (`powercfg /waketimers`, `/devicequery wake_armed`); and the \
+last times it slept and woke, with what woke it (the System log). Use it when a PC does not go \
+to sleep, its screen never turns off, or it is on again by itself at night. A request holds off \
+only the sleep that comes by itself: sleep the user chooses still happens. Who asks and the \
+wake timers need Anabolic running as administrator; the rest is told to any account. It only \
+reads, and opens no process. Windows only.";
+
+/// Who asks, for a request or a wake timer.
+fn asker_json(asker: &anabolic_core::awake::Asker) -> Value {
+    use anabolic_core::awake::Asker;
+    let mut out = json!({
+        "who": asker.name(),
+        "kind": asker.kind().to_lowercase(),
+    });
+    match asker {
+        Asker::Program { pid, .. } => out["pid"] = json!(pid),
+        Asker::Service { pid, path, name } => {
+            out["pid"] = json!(pid);
+            if name.is_some() {
+                out["hosted_in"] = json!(path.rsplit('\\').next().unwrap_or(path));
+            }
+        }
+        Asker::Driver { device, .. } => {
+            if !device.is_empty() {
+                out["device"] = json!(device);
+            }
+        }
+    }
+    if asker.nameless() {
+        out["note"] = json!(
+            "It asks the old way, without a name: Windows cannot say which driver it is \
+             (powercfg lists it as Legacy Kernel Caller)."
+        );
+    }
+    out
+}
+
+/// What keeps the PC awake and what may wake it.
+fn sleep_json(a: &anabolic_core::awake::Awake, snap: &Snapshot) -> Value {
+    use anabolic_core::awake::{self, Effect, Request};
+    let row = |r: &Request| -> Value {
+        let mut row = asker_json(&r.asker);
+        row["asks"] = json!(
+            r.asks
+                .iter()
+                .map(|a| a.label())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if let Some(reason) = &r.reason {
+            row["reason"] = json!(reason);
+        }
+        if r.times > 1 {
+            row["requests"] = json!(r.times);
+        }
+        if !r.sound.is_empty() {
+            row["sound"] = json!(
+                r.sound
+                    .iter()
+                    .map(|s| json!({
+                        "endpoint": s.endpoint,
+                        "recording": s.recording,
+                        "programs": crate::awake_view::sound_names(snap, &s.pids),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        }
+        row
+    };
+    let requests = |effect: Effect| -> Vec<Value> { a.with(effect).into_iter().map(row).collect() };
+    let mut out = json!({
+        "verdict": a.verdict(),
+        "sleeps": if a.modern {
+            "the modern way: standby with the network on (S0)"
+        } else if a.can_sleep {
+            "the old way: everything off but the memory (S3)"
+        } else {
+            "not at all: the firmware offers no sleep"
+        },
+        "hibernation": if a.can_hibernate { "on" } else { "off" },
+    });
+    if !a.notes.is_empty() {
+        out["notes"] = json!(a.notes);
+    }
+    if a.requests.is_some() {
+        out["holds_sleep_off"] = json!(requests(Effect::NoSleep));
+        let away = requests(Effect::AwayMode);
+        if !away.is_empty() {
+            out["turns_sleep_into_away_mode"] = json!(away);
+        }
+        // Every request that asks for the screen: one that holds sleep off
+        // as well is in both lists.
+        out["keeps_screen_on"] = json!(a.for_screen().into_iter().map(row).collect::<Vec<_>>());
+        out["asks_for_something_else"] = json!(requests(Effect::Neither));
+    }
+    if let Some(plan) = &a.plan {
+        let after = |secs: Option<u32>| secs.map(awake::span);
+        out["power_plan"] = json!({
+            "name": plan.name,
+            "on_battery": plan.on_battery,
+            "screen_off_after": after(plan.screen_off),
+            "sleep_after": after(plan.sleep),
+            "hibernate_after": after(plan.hibernate),
+            "wake_timers": plan.wake_timers.map(awake::wake_timers_label),
+        });
+    }
+    if let Some(timers) = &a.timers {
+        out["wake_timers"] = json!(
+            timers
+                .iter()
+                .map(|t| {
+                    let mut row = asker_json(&t.asker);
+                    row["due"] = super::json::filetime(t.due);
+                    row["in_s"] = json!((t.due - a.at).max(0) / 10_000_000);
+                    if let Some(reason) = &t.reason {
+                        row["reason"] = json!(reason);
+                    }
+                    row
+                })
+                .collect::<Vec<_>>()
+        );
+    }
+    out["devices_allowed_to_wake_it"] = json!(a.armed);
+    match &a.wakes_unknown {
+        Some(e) => out["woke_before_unknown"] = json!(e),
+        None => {
+            out["woke_before"] = json!(
+                a.wakes
+                    .iter()
+                    .map(|w| json!({
+                        "slept": super::json::filetime(w.slept),
+                        "woke": super::json::filetime(w.woke),
+                        "asleep_s": (w.woke - w.slept).max(0) / 10_000_000,
+                        "from": if w.hibernated { "hibernation" } else { "sleep" },
+                        "by": w.by.sentence(),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            if a.wakes.is_empty()
+                && let Some(from) = a.log_from
+            {
+                out["no_sleep_on_record_since"] = super::json::filetime(from);
+            }
+        }
+    }
+    out
+}
+
 #[tool_router(router = system_tools, vis = "pub(super)")]
 impl AnabolicMcp {
     #[tool(
@@ -549,6 +1167,30 @@ impl AnabolicMcp {
             })).collect::<Vec<_>>(),
             "notes": read.notes,
         }))
+    }
+
+    #[tool(
+        description = SLEEP,
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_sleep(&self) -> Result<CallToolResult, ErrorData> {
+        if let Some(refused) = self.refuse(McpKind::Read) {
+            return refused;
+        }
+        if cfg!(not(windows)) {
+            return fail(
+                "This is read on Windows only. On Linux `systemd-inhibit --list` says who \
+                 holds sleep off.",
+            );
+        }
+        let snap = self.snapshot().await;
+        let read = blocking(anabolic_core::awake::read).await;
+        ok(sleep_json(&read, &snap))
     }
 
     #[tool(
@@ -979,6 +1621,51 @@ impl AnabolicMcp {
     }
 
     #[tool(
+        description = VMS,
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn get_virtual_machines(
+        &self,
+        Parameters(args): Parameters<VmArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        if let Some(refused) = self.refuse(McpKind::Read) {
+            return refused;
+        }
+        if cfg!(not(windows)) {
+            return fail(
+                "On Linux a virtual machine is a process like any other (qemu, say) with its \
+                 memory, and a container's processes are in the list: list_processes has them.",
+            );
+        }
+        let snap = self.snapshot().await;
+        let wsl_on = anabolic_core::vms::wsl_runs(&snap.processes);
+        let more = anabolic_core::vms::More {
+            distributions: true,
+            processes: args.processes.unwrap_or(false),
+            space: args.space.unwrap_or(false),
+        };
+        let vms = blocking(move || {
+            let first = anabolic_core::vms::read_more(wsl_on, more);
+            if !rates_missing(&first) {
+                return first;
+            }
+            // What is a rate takes two readings.
+            std::thread::sleep(Duration::from_secs(1));
+            anabolic_core::vms::read_more(wsl_on, more)
+        })
+        .await;
+        let limit = args.limit.map_or(LINUX_PROCESSES, |n| {
+            (n as usize).clamp(1, LINUX_PROCESSES_MOST)
+        });
+        ok(vms_json(&vms, &snap, args.all.unwrap_or(false), limit))
+    }
+
+    #[tool(
         description = "Disks: every physical disk with its partitions (type, file system, \
                        where mounted, space) and volumes, activity, throughput, IOPS, \
                        response time, queue and temperature, and its health as the drive \
@@ -1070,7 +1757,10 @@ impl AnabolicMcp {
                        reports them; the 10 processes using the GPU most, the 10 holding the most \
                        video memory, and those spilling: bytes a process wanted in the card's \
                        own memory but keeps in system memory as it is full (spilled_bytes, a \
-                       common cause of stutter). A live snapshot; the list is empty on a machine \
+                       common cause of stutter). When a card's own memory is full, \
+                       video_memory_full names it, the programs that are short and by how \
+                       much, who holds its memory, and what closing would free. A live snapshot; \
+                       the list is empty on a machine \
                        without a GPU the system can read. get_process shows one process' use of \
                        each GPU; get_displays covers the monitors, get_sensors every \
                        temperature, get_hardware the processor and board.",
@@ -1086,12 +1776,37 @@ impl AnabolicMcp {
             return refused;
         }
         let snap = self.snapshot().await;
-        ok(json!({
+        let mut out = json!({
             "gpus": gpus_json(&snap),
             "busiest_processes": top_by(&snap, 10, |p| p.gpu as f64),
             "most_gpu_memory_bytes": top_by(&snap, 10, |p| p.gpu_dedicated as f64),
             "spilling_bytes": top_by(&snap, 10, |p| p.gpu_spilled as f64),
-        }))
+        });
+        if let Some(full) = anabolic_core::vram::full(&snap, false) {
+            let programs = |list: &[anabolic_core::vram::Holding]| -> Vec<Value> {
+                list.iter()
+                    .take(8)
+                    .map(|h| {
+                        json!({
+                            "name": &*h.name,
+                            "bytes": h.bytes,
+                            "processes": h.processes,
+                            "largest_pid": h.key.pid,
+                        })
+                    })
+                    .collect()
+            };
+            out["video_memory_full"] = json!({
+                "gpu": &*full.name,
+                "used_bytes": full.used,
+                "total_bytes": full.total,
+                "kept_in_system_memory_bytes": full.spilled,
+                "short_programs": programs(&full.short),
+                "holders": programs(&full.holders),
+                "what_it_means": crate::vram_alert::told(&full, snap.own_pid),
+            });
+        }
+        ok(out)
     }
 
     #[tool(
@@ -1213,8 +1928,14 @@ impl AnabolicMcp {
 
     #[tool(
         description = "Stutters: frame rate, 1 % lows, frame times and stutter counts of every \
-                       program that draws (games), the latest stutters, and DPC/ISR time per \
-                       driver (LatencyMon style) with the longest spikes. Watches for \
+                       program that draws (games), the latest stutters, DPC/ISR time per \
+                       driver (LatencyMon style) with the longest spikes, and the sound that \
+                       dropped out as Windows' audio engine saw it: when, for how long, what \
+                       broke (a program's stream ran dry, recorded sound was not taken, or the \
+                       device's own stream) and the programs playing then. The engine names the \
+                       stream, not its program, so with several playing it is one of them. A \
+                       stream a program leaves running empty is told apart and not counted. A \
+                       dropout is known about three seconds after it ends. Watches for \
                        watch_seconds first (default 5) if the trace was not already running. No \
                        game is opened.",
         annotations(
@@ -1274,11 +1995,34 @@ impl AnabolicMcp {
             })).collect::<Vec<_>>(),
             "highest_us_per_cpu": l.per_cpu_highest_us.iter().map(|u| u.round()).collect::<Vec<_>>(),
         }));
+        let sound = s.audio.as_ref().map(|a| {
+            json!({
+                "dropouts_since_listening": a.count,
+                "latest_dropouts": a.dropouts.iter().rev().take(30).map(|d| json!({
+                    "at": json::system_time(d.at),
+                    "lasted_ms": d.ms.map(|ms| (f64::from(ms) * 10.0).round() / 10.0),
+                    // Said only where it is so.
+                    "went_on_longer": d.more.then_some(true),
+                    "what": d.what,
+                    "playing_then": d.programs.iter().map(|(_, name)| &**name)
+                        .collect::<Vec<_>>().join(", "),
+                    "kind": d.kind.key(),
+                    "of_a_recording": d.capture.then_some(true),
+                    "pids_then": d.programs.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "playing_now": a.playing.iter().map(|name| &**name).collect::<Vec<_>>(),
+                "streams_left_running_unused": a.idle_streams,
+                "not_counted_at_the_edge_of_a_sound": a.at_an_edge,
+                "lost_events": a.lost_events,
+            })
+        });
         ok(json!({
             "frames": frames,
             "frame_trace_error": s.frame_trace_error,
             "driver_latency": latency,
             "latency_trace_error": s.latency_trace_error,
+            "sound": sound,
+            "sound_trace_error": s.audio_trace_error,
         }))
     }
 
@@ -1311,8 +2055,8 @@ impl AnabolicMcp {
 
     #[tool(
         description = "One program over the last days, whatever its processes and PIDs were: \
-                       each day's processor time (in seconds of one core), most private memory, \
-                       disk and I/O and network bytes, and each hour's CPU share of the machine \
+                       each day's processor time (in seconds of one core), most private memory \
+                       and GPU memory, disk and I/O and network bytes, and each hour's CPU share of the machine \
                        (average and busiest ten seconds), memory and bytes moved. From the \
                        history, which records every program's minutes while Anabolic runs. Use \
                        it for \"is it always like this\" or \"when did it start using so \

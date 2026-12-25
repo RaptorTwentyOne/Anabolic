@@ -19,6 +19,11 @@ pub enum ThreadPriority {
     BelowNormal,
     /// The collector and the traces, which must keep up under load.
     AboveNormal,
+    /// The reader of a trace that times a game: it takes every event as it
+    /// comes, whatever Anabolic's own standing is then (see `give_way`). A
+    /// reader that fell behind would lose events, and a lost frame reads
+    /// as a stutter.
+    Urgent,
     /// Long reading the user did not wait for (finding duplicates): the
     /// lowest CPU, disk and memory priority, so what the user does goes
     /// first.

@@ -372,7 +372,7 @@ pub fn show(
 
     ui.horizontal(|ui| {
         if view.filter_box(ui, "Filter: name, publisher, command", rows.len(), total) {
-            ui.ctx().request_repaint();
+            crate::repaint(ui.ctx());
         }
         ui.add_space(6.0);
         ui.checkbox(&mut page.windows, OWN.0).on_hover_text(OWN.1);

@@ -96,6 +96,8 @@ pub struct EnrichRequest {
     pub sid: Option<Arc<[u8]>>,
     /// Image path as reported by the process scan, when it had one.
     pub nt_path: Option<String>,
+    /// The process's name as the scan has it.
+    pub name: Arc<str>,
 }
 
 pub struct Enriched {

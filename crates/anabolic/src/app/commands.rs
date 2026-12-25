@@ -267,6 +267,16 @@ impl App {
                     self.relaunching = true;
                     self.actions.run(Action::RelaunchElevated);
                 }
+                #[cfg(windows)]
+                UiCmd::RecordSession(pid) => self.record_session(pid),
+                #[cfg(windows)]
+                UiCmd::StopSession => self.stop_session(),
+                #[cfg(windows)]
+                UiCmd::ShowSession(id) => {
+                    self.settings.tab = Tab::Stutters;
+                    self.stutters.showing = crate::stutters_page::Showing::Sessions;
+                    self.stutters.sessions.show_session(id);
+                }
                 UiCmd::SetStartup(item, on) => {
                     self.startup.busy = true;
                     self.startup_watch.set_enabled(*item, on);
@@ -330,10 +340,8 @@ impl App {
                     self.find.open = true;
                     self.find.query = text.clone();
                     self.find.pending = true;
-                    self.inspector.request(InspectRequest::FindHandles {
-                        query: text,
-                        exclude: Vec::new(),
-                    });
+                    self.inspector
+                        .request(find_request(text, &self.settings.find_skip));
                 }
                 UiCmd::Thread { key, tid, op } => self.actions.run(Action::Thread {
                     pid: key.pid,
@@ -818,10 +826,10 @@ impl App {
                     self.confirm = Some((dialog, Pending::WaitChain(key)));
                 }
                 UiCmd::OpenFind => self.open_find(),
-                UiCmd::FindHandles { query, exclude } => {
+                UiCmd::FindHandles { query } => {
                     self.find.pending = true;
                     self.inspector
-                        .request(InspectRequest::FindHandles { query, exclude });
+                        .request(find_request(query, &self.settings.find_skip));
                 }
                 UiCmd::ConfirmCloseHandle(found) => {
                     let dialog = ConfirmDialog {

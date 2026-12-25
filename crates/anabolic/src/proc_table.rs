@@ -120,6 +120,15 @@ pub enum UiCmd {
     /// Ask before writing a dump of the running kernel (Windows).
     #[cfg_attr(not(windows), allow(dead_code))]
     ConfirmKernelDump,
+    /// Record a session of this process from now on (Windows).
+    #[cfg(windows)]
+    RecordSession(u32),
+    /// End the recording under way and keep its session.
+    #[cfg(windows)]
+    StopSession,
+    /// Open a kept session on the Stutters page.
+    #[cfg(windows)]
+    ShowSession(String),
     /// Empty the system's DNS cache.
     FlushDns,
     /// Copy a report of this PC to the clipboard.
@@ -198,7 +207,6 @@ pub enum UiCmd {
     OpenFind,
     FindHandles {
         query: String,
-        exclude: Vec<String>,
     },
     ConfirmCloseHandle(anabolic_core::handles::FoundHandle),
     FindZombies,

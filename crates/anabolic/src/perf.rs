@@ -57,6 +57,10 @@ pub enum PerfView {
     Devices,
     /// What costs speed without saying so.
     Checkup,
+    /// What keeps the PC awake and what may wake it.
+    Sleep,
+    /// What runs in WSL and in Docker, and what it takes.
+    Vms,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -72,10 +76,19 @@ pub fn show(
     health: &mut crate::disk_health::DiskHealth,
     devices: &mut crate::devices_view::DevicesView,
     checkup: &mut crate::checkup_view::CheckupView,
+    vms: &mut crate::vms_view::VmsView,
+    awake: &mut crate::awake_view::AwakeView,
     out: &mut Vec<UiCmd>,
 ) {
-    let summary = crate::devices_view::summary(devices.devices().map(|d| d.as_ref()));
-    let checked = crate::checkup_view::summary(checkup.checkup().map(|c| c.as_ref()));
+    let lines = Lines {
+        devices: crate::devices_view::summary(devices.devices().map(|d| d.as_ref())),
+        checked: crate::checkup_view::summary(checkup.checkup().map(|c| c.as_ref())),
+        asleep: crate::awake_view::summary(awake.get()),
+        // Its page is there to be chosen where there is something for it,
+        // and stays while it is the one that shows.
+        machines: (vms.there(snap) || *view == PerfView::Vms)
+            .then(|| crate::vms_view::summary(snap)),
+    };
     egui::Panel::left("perf-nav")
         .exact_size(240.0)
         .resizable(false)
@@ -84,7 +97,7 @@ pub fn show(
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add_space(6.0);
-                    nav(ui, view, snap, hw, displays, summary, checked);
+                    nav(ui, view, snap, hw, displays, lines);
                 });
         });
     // A table of its own, which scrolls by itself.
@@ -102,7 +115,7 @@ pub fn show(
         let output = area.show(ui, |ui| match *view {
             PerfView::Cpu => cpu(ui, snap, cpu_name, &hw.topology, core, out),
             PerfView::CpuInfo => cpu_info(ui, snap, hw),
-            PerfView::Memory => memory(ui, snap, zombies, out),
+            PerfView::Memory => memory(ui, snap, zombies, vms, out),
             PerfView::MemoryInfo => memory_info(ui, snap, hw),
             PerfView::Disk => disk(ui, snap, view, health, out),
             PerfView::PhysicalDisk(n) => physical_disk(ui, snap, n, health, out),
@@ -114,6 +127,8 @@ pub fn show(
             PerfView::Displays => crate::displays_view::show(ui, displays),
             PerfView::Devices => {}
             PerfView::Checkup => crate::checkup_view::show(ui, checkup, out),
+            PerfView::Sleep => crate::awake_view::show(ui, awake, snap, out),
+            PerfView::Vms => crate::vms_page::show(ui, vms, snap, out),
         });
         crate::bench::scrolled_to(output.state.offset.y, output.content_size.y);
     });
@@ -145,14 +160,22 @@ fn volume_letters(d: &anabolic_core::disk::DiskStats) -> String {
     }
 }
 
+/// What the navigation says of the views that are read on their own.
+struct Lines {
+    devices: String,
+    checked: String,
+    asleep: String,
+    /// None where there is nothing to show a page of virtual machines for.
+    machines: Option<String>,
+}
+
 fn nav(
     ui: &mut Ui,
     view: &mut PerfView,
     snap: &Snapshot,
     hw: &HardwareInfo,
     displays: Option<&[anabolic_core::displays::Display]>,
-    devices: String,
-    checked: String,
+    lines: Lines,
 ) {
     let h = &snap.history;
     let s = &snap.system;
@@ -304,14 +327,34 @@ fn nav(
     cards.push(Card {
         view: PerfView::Checkup,
         title: "Checkup".into(),
-        value: checked,
+        value: lines.checked,
         graph: None,
         child: false,
     });
+    // Windows' lists of who holds the PC awake; elsewhere there is
+    // nothing to show.
+    if cfg!(windows) {
+        cards.push(Card {
+            view: PerfView::Sleep,
+            title: "Sleep".into(),
+            value: lines.asleep,
+            graph: None,
+            child: false,
+        });
+    }
+    if let Some(machines) = lines.machines {
+        cards.push(Card {
+            view: PerfView::Vms,
+            title: "Virtual machines".into(),
+            value: machines,
+            graph: None,
+            child: false,
+        });
+    }
     cards.push(Card {
         view: PerfView::Devices,
         title: "Devices".into(),
-        value: devices,
+        value: lines.devices,
         graph: None,
         child: false,
     });
@@ -798,7 +841,13 @@ fn band(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut Ui)) {
     });
 }
 
-fn memory(ui: &mut Ui, snap: &Snapshot, zombies: &ZombieView, out: &mut Vec<UiCmd>) {
+fn memory(
+    ui: &mut Ui,
+    snap: &Snapshot,
+    zombies: &ZombieView,
+    vms: &crate::vms_view::VmsView,
+    out: &mut Vec<UiCmd>,
+) {
     let h = &snap.history;
     let m = &snap.system.memory;
     title(ui, "Memory", &fmt::bytes(m.total));
@@ -954,6 +1003,7 @@ fn memory(ui: &mut Ui, snap: &Snapshot, zombies: &ZombieView, out: &mut Vec<UiCm
             ),
         ],
     );
+    crate::vms_view::memory_section(ui, snap, vms, out);
     top(
         ui,
         snap,

@@ -63,7 +63,7 @@ impl DevicesView {
             .name("devices".into())
             .spawn(move || {
                 let _ = tx.send(anabolic_core::devices::read());
-                ctx.request_repaint();
+                crate::repaint(&ctx);
             });
         match spawned {
             Ok(_) => {
