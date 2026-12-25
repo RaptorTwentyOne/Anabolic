@@ -124,16 +124,38 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # The release's notes are its part of CHANGELOG.md, the same text the
-      # app shows as What's new; a tag without one is not released.
+      # app shows as What's new; a tag without one is not released. GitHub
+      # ends a line of a release's notes wherever the text ends one, and
+      # the changelog is wrapped: left so, the notes show as a narrow
+      # column. The lines of each paragraph and list item are joined into
+      # one; should the joined text not hold the same words, the part goes
+      # out as it is.
       - name: Notes
         id: notes
         run: |
           version="${GITHUB_REF_NAME#v}"
           echo "title=Anabolic $version" >> "$GITHUB_OUTPUT"
-          awk -v v="$version" '$0 ~ "^## " v "( |$)" { on = 1; next } /^## / { on = 0 } on' crates/anabolic/CHANGELOG.md > notes.md
-          if ! grep -q '[^[:space:]]' notes.md; then
+          awk -v v="$version" '$0 ~ "^## " v "( |$)" { on = 1; next } /^## / { on = 0 } on' crates/anabolic/CHANGELOG.md > part.md
+          if ! grep -q '[^[:space:]]' part.md; then
             echo "crates/anabolic/CHANGELOG.md has no part for $version" >&2
             exit 1
+          fi
+          words() { tr -s '[:space:]' '\n' < "$1"; }
+          if ! awk '
+            function flush() { if (held) print text; held = 0 }
+            /^[ \t]*(```|~~~)/ { flush(); print; fence = !fence; next }
+            fence { print; next }
+            { sub(/[ \t]+$/, "") }
+            /^$/ { flush(); print; next }
+            /^[ \t]*#+[ \t]/ || /^[ \t]*#+$/ || /^[ \t]*[>|]/ || /^[ \t]*(-+|=+|\*+|_+)$/ { flush(); print; next }
+            /^[ \t]*([-*+]|[0-9]+[.)])[ \t]/ { flush(); text = $0; held = 1; next }
+            !held && /^(    |\t)/ { print; next }
+            held { sub(/^[ \t]+/, ""); text = text " " $0; next }
+            { text = $0; held = 1 }
+            END { flush() }
+          ' part.md > notes.md || [ "$(words part.md)" != "$(words notes.md)" ]; then
+            echo "::warning::The notes' lines were not joined: the joined text did not hold the words of CHANGELOG.md"
+            cp part.md notes.md
           fi
           cat >> notes.md <<'EOF'
 
