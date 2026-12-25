@@ -4,7 +4,7 @@ What changed in each release of Anabolic, newest first. Anabolic carries
 this file inside it: the first time a new version starts, it shows what is
 new since the one before.
 
-## Unreleased
+## 0.9.0 (2026-12-25)
 
 Why did it stutter? A game's session is recorded from start to end, and
 each stutter says what it was spent on; the session fits on a card to
