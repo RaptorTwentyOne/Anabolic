@@ -3,7 +3,8 @@ name: Release
 # Pushing a tag such as v0.1.0 builds anabolic.exe and anabolic-cli.exe (its
 # terminal commands), their installer and the Linux executable and puts
 # them, with the licenses and the third-party notices, on one draft release
-# to look over before publishing.
+# to look over before publishing. The Windows programs' symbols go beside
+# them, in a zip of their own.
 on:
   push:
     tags: ["v*"]
@@ -26,7 +27,16 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # With names and line numbers in the .pdb the linker writes beside each
+      # program: the profile asks for no debug info, and the .pdb then names
+      # nothing of Anabolic's own code. Each release keeps the one of its
+      # build, since only that one names the frames of a crash dump of these
+      # very programs, or an address in stalls.log. The programs stay as
+      # they are: the debug info is in the .pdb, and they hold its file name
+      # and id either way.
       - run: cargo build --release --locked
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
       - run: cargo install cargo-about --locked --features cli --version 0.9.2
       - run: cargo about generate about.hbs -o THIRD-PARTY-NOTICES.html
       # Sign target/release/anabolic.exe and anabolic-cli.exe here once
@@ -48,6 +58,14 @@ jobs:
           Copy-Item target/release/anabolic.exe, target/release/anabolic-cli.exe, README.md, PRIVACY.md, LICENSE-MIT, LICENSE-APACHE, THIRD-PARTY-NOTICES.html $name
           Copy-Item crates/anabolic/assets/fonts/OFL.txt "$name/OFL-Aldrich.txt"
           Compress-Archive $name "$name.zip"
+      # The symbols, in no package: nothing that runs needs them. The name
+      # must not end as the zip's or the installer's does, which is how
+      # every installed copy finds its update.
+      - name: Symbols
+        shell: pwsh
+        run: |
+          $name = "anabolic-$env:GITHUB_REF_NAME-windows-x64"
+          Compress-Archive target/release/anabolic.pdb, target/release/anabolic_cli.pdb "$name-symbols.zip"
       # The installer, from the same files (see installer/anabolic.wixproj).
       # Installed copies update through it, so it has to be on every release
       # from now on.
@@ -128,7 +146,8 @@ jobs:
           merge-multiple: true
       # A .sha256 beside each file, in the form `sha256sum -c` reads. GitHub
       # shows the same digest beside each download, and the updater checks
-      # that one; it takes only the names ending in .zip and .msi.
+      # that one; it takes only the names ending in -windows-x64.zip,
+      # -windows-x64.msi and -linux-x64.zip.
       - name: Checksums
         working-directory: dist
         run: |
@@ -151,5 +170,7 @@ jobs:
             dist/anabolic-*-windows-x64.msi.sha256
             dist/anabolic-*-windows-x64.zip
             dist/anabolic-*-windows-x64.zip.sha256
+            dist/anabolic-*-windows-x64-symbols.zip
+            dist/anabolic-*-windows-x64-symbols.zip.sha256
             dist/anabolic-*-linux-x64.zip
             dist/anabolic-*-linux-x64.zip.sha256
